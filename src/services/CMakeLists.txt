@@ -1,5 +1,6 @@
 # services/: worker-thread services above the engine (plan §3): store (atomic saves, bundle, autosave), library
-# (sample files, decoding, the sample pool), interop, analysis (AUDIO INPUT BPM, the AUDIO IN sync's beat tracker).
+# (sample files, decoding, the sample pool), interop, universal (UNIVERSAL PROJECT LOADING: other apps' projects,
+# universal/README.md), analysis (AUDIO INPUT BPM, the AUDIO IN sync's beat tracker).
 # May include base, hal, model, params, edit, dsp.
 app_module(services
     SOURCES
@@ -28,7 +29,6 @@ app_module(services
         interop/sp16/MigrationReport.cpp
         interop/sp16/PrjBundle.cpp
         interop/sp16/ProjectSidecar.cpp
-        interop/sp16/TristanSidecar.cpp
         interop/sp16/PropDesc.cpp
         interop/sp16/StepMatrix.cpp
         interop/sp16/StockDisk.cpp
@@ -36,5 +36,13 @@ app_module(services
         interop/sp16/StockZip.cpp
         interop/sp16/StockIR.cpp
         interop/sp16/ValueTreeCodec.cpp
+        universal/Adapter.cpp
+        universal/Detect.cpp
+        universal/Sources.cpp
+        universal/Universal.cpp
+        universal/sources/Freesp16.cpp
+        universal/sources/Freesp16Family.cpp
+        universal/sources/LiveSp16.cpp
+        universal/sp16app/TristanSidecar.cpp
     DEPS app::base app::dsp app::model app::params app::edit
     LIBS app::zlib app::dr_codecs)

@@ -8,6 +8,9 @@
 #include "gui/screens/project/ProjectSource.h"
 #include "model/Project.h"
 #include "services/interop/sp16/Exporter.h"
+#include "services/store/Bundle.h"
+#include "services/universal/RawTree.h"
+#include "services/universal/Universal.h"
 
 #include "base/os/File.h"
 
@@ -15,6 +18,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <fstream>
 #include <span>
 
 namespace fs = std::filesystem;
@@ -255,4 +259,136 @@ TEST_CASE("Frame area: OPEN lists stock .prj files in the projects folder and re
     CHECK_FALSE(ok);
     CHECK(why.find("freesp16 v1") != std::string::npos);
     CHECK(why.find("no manifest") == std::string::npos);
+}
+
+namespace
+{
+std::string readBytes(const fs::path& f)
+{
+    std::ifstream in(f, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), {});
+}
+void writeBytes(const fs::path& f, const services::store::cbor::Bytes& bytes)
+{
+    std::ofstream(f, std::ios::binary | std::ios::trunc)
+        .write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+}
+services::store::cbor::Value decodeFile(const fs::path& f)
+{
+    const auto text = readBytes(f);
+    auto v = services::store::cbor::decode(std::as_bytes(std::span(text.data(), text.size())));
+    REQUIRE(v);
+    return std::move(v.value());
+}
+
+// A bundle this app saved, made into one freesp16 saved: no writer mark, and SCENE 1 PATTERN 1 with its TRACK LENGTH
+// (Pattern 7, an array: TRACK 1 plays 12 of 16 steps).
+void asFreesp16(const fs::path& bundle)
+{
+    namespace store = services::store;
+    namespace raw = services::universal::raw;
+    using store::cbor::Value;
+    const auto chunk = std::string(store::sceneChunkName(0));
+    auto scene = decodeFile(bundle / chunk);
+    const auto patternsTag = raw::tag<&model::Scene::patterns>();
+    if (raw::at(scene, patternsTag) == nullptr)
+        scene.set(Value(patternsTag), Value(store::cbor::Map {}));
+    auto& patterns = *raw::at(scene, patternsTag);
+    if (raw::at(patterns, 0) == nullptr)
+        patterns.set(Value(0), Value(store::cbor::Map {}));
+    auto& pattern = *raw::at(patterns, 0);
+    pattern.set(Value(raw::tag<&model::Pattern::length>()), Value(16));
+    store::cbor::Array lengths(base::kTracks, Value(0));
+    lengths[0] = Value(12);
+    pattern.set(Value(7), Value(std::move(lengths)));
+    const auto bytes = store::cbor::encode(scene);
+    writeBytes(bundle / chunk, bytes);
+
+    auto manifest = decodeFile(bundle / "manifest.cbor");
+    auto* entries = raw::at(manifest, 4);
+    REQUIRE(entries != nullptr);
+    for (auto& e : entries->array())
+    {
+        raw::erase(e, store::kEntryWriterKey);
+        raw::erase(e, store::kEntryWriterRevisionKey);
+        if (const auto* file = raw::at(e, 1); file != nullptr && file->asText() == chunk)
+        {
+            e.set(Value(3), Value(static_cast<unsigned long long>(bytes.size())));
+            e.set(Value(4), Value(static_cast<unsigned long long>(store::crc32c(bytes))));
+        }
+    }
+    writeBytes(bundle / "manifest.cbor", store::cbor::encode(manifest));
+}
+} // namespace
+
+TEST_CASE("Frame area: OPEN lists freesp16's projects beside the data folder and imports one as a copy",
+          "[universal]")
+{
+    namespace store = services::store;
+    const auto dir = scratch("universal");
+    app::Document::Config dc;
+    dc.dataDir = dir / "hdslaveos-sp16-data";
+    dc.autosave = false;
+    app::Document doc(dc);
+    (void) doc.start(0);
+    app::AppContext context;
+    context.bus = &doc.bus();
+    context.document = &doc;
+    app::UiRouter router;
+    app::registerFrameArea(router, context);
+    auto& src = *static_cast<const gui::screens::ProjectView*>(router.view("project"))->source;
+
+    // freesp16's project on the same stick.
+    const auto theirs = dir / "freesp16-data" / "freesp16" / "Projects" / "Theirs.sixteen";
+    auto project = model::newProject();
+    project->settings.tempo = 97;
+    REQUIRE(store::saveBundle(*project, theirs, {.dirty = store::Dirty::all()}));
+    asFreesp16(theirs);
+    const auto before = readBytes(theirs / "manifest.cbor");
+    const auto beforeScene = readBytes(theirs / std::string(store::sceneChunkName(0)));
+
+    const auto rows = src.list(gui::screens::ProjectSort::Name);
+    const auto it = std::find_if(rows.begin(), rows.end(), [](const auto& e) { return e.name == "Theirs"; });
+    REQUIRE(it != rows.end());
+    CHECK(it->foreign);
+    CHECK(it->external);
+    CHECK(it->location == "FREESP16");
+
+    bool ok = false;
+    std::string why;
+    const auto open = [&](const gui::screens::ProjectEntry& e) {
+        src.open(e, {}, [&](bool k, std::string w, std::vector<std::string>) { ok = k, why = std::move(w); });
+    };
+    open(*it);
+    INFO(why);
+    REQUIRE(ok);
+    CHECK(src.currentName() == "Theirs");
+    CHECK(doc.bundle() == doc.projectsDir() / "Theirs.sixteen");
+    CHECK(doc.bus().project().settings.tempo == 97);
+    CHECK(doc.bus().project().scenes[0].patterns[0].loops.length[0] == 12); // their TRACK LENGTH
+    CHECK(doc.bus().project().scenes[0].stockEnvelopeTiming == true);        // read by freesp16's envelope law
+    CHECK(fs::is_regular_file(doc.bundle() / fs::path(services::universal::kReportFile)));
+    CHECK(readBytes(theirs / "manifest.cbor") == before); // the other app's bundle is never written
+    CHECK(readBytes(theirs / std::string(store::sceneChunkName(0))) == beforeScene);
+
+    // The copy is this app's project now: listed as one.
+    const auto again = src.list(gui::screens::ProjectSort::Name);
+    CHECK(std::count_if(again.begin(), again.end(), [](const auto& e) { return e.name == "Theirs" && ! e.foreign; }) ==
+          1);
+
+    // A freesp16 bundle copied into this app's own folder by hand has no folder to say whose it is: OPEN reads it in
+    // place, and its content says freesp16 wrote it.
+    std::error_code ec;
+    fs::copy(theirs, doc.projectsDir() / "Copied.sixteen", fs::copy_options::recursive, ec);
+    REQUIRE_FALSE(ec);
+    const auto mine = src.list(gui::screens::ProjectSort::Name);
+    const auto copied = std::find_if(mine.begin(), mine.end(), [](const auto& e) { return e.name == "Copied"; });
+    REQUIRE(copied != mine.end());
+    CHECK_FALSE(copied->foreign);
+    open(*copied);
+    INFO(why);
+    REQUIRE(ok);
+    CHECK(doc.bundle() == doc.projectsDir() / "Copied.sixteen");
+    CHECK(doc.bus().project().scenes[0].patterns[0].loops.length[0] == 12);
+    CHECK(doc.bus().project().scenes[0].stockEnvelopeTiming == true);
 }

@@ -51,6 +51,7 @@ app_unit_tests(engine DEPS app::engine)
 app_unit_tests(midi DEPS app::midi app::platform_shared)
 app_unit_tests(sync DEPS app::sync)
 app_unit_tests(services DEPS app::services)
+app_unit_tests(universal DEPS app::services)
 app_unit_tests(domain DEPS app::domain)
 app_unit_tests(surface DEPS app::surface)
 app_unit_tests(audio DEPS app::audio)
@@ -72,6 +73,13 @@ add_test(NAME "app: app-info icon" COMMAND Python3::Interpreter ${PROJECT_SOURCE
                                            $<TARGET_FILE:${PROJECT_NAME}>)
 set_tests_properties("app: app-info icon" PROPERTIES LABELS "unit:app" PASS_REGULAR_EXPRESSION
                      "app-info icon: sha256 73672db0cceaba3b54d528a5acc6e9ec270e748638bb1489f37f67d340aa3cfe")
+
+# UNIVERSAL PROJECT LOADING's table of the other apps' revisions (src/services/universal/upstreams.tsv): its format and
+# rules files only; what changed upstream is tools/universal-drift.py's job, run by hand (it needs the network).
+add_test(NAME "universal: upstreams table" COMMAND Python3::Interpreter ${PROJECT_SOURCE_DIR}/tools/universal-drift.py
+                                                   --check)
+set_tests_properties("universal: upstreams table" PROPERTIES LABELS "unit:universal" PASS_REGULAR_EXPRESSION
+                     "universal upstreams: [0-9]+ apps, table well formed")
 
 # CLAP host (src/plugin): the test plug-ins are built as .clap modules next to each other; the tests load them.
 set(APP_CLAP_FIXTURE_DIR ${CMAKE_CURRENT_BINARY_DIR}/clap-fixtures)

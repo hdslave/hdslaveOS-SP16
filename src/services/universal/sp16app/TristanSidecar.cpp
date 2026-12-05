@@ -1,4 +1,4 @@
-#include "services/interop/sp16/TristanSidecar.h"
+#include "services/universal/sp16app/TristanSidecar.h"
 
 #include "base/Limits.h"
 #include "model/FollowRule.h"
@@ -19,6 +19,7 @@
 #include <set>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace services::interop::sp16
 {
@@ -223,6 +224,13 @@ bool effect(const Node* n, model::EffectSlot& slot, Unit unit)
         slot.type1 = integer(n, "bType1");
         slot.type2 = integer(n, "bType2");
         fxValues(property(n, "params"), slot.params);
+        if (type == T::Transient) // SP-16 APP: knob 5 MIX, knob 6 CLIP (0 / 1); here MIX is knob 6, CLIP the option
+        {
+            const double clip = slot.params[5];
+            slot.params[5] = slot.params[4];
+            slot.params[4] = 0.0;
+            slot.type1 = clip >= 0.5 ? 1 : 0;
+        }
         changed = true;
     }
     if (const auto* extra = property(n, "sp16Params"); extra != nullptr && extra->t == Var::T::Array && slot.type != T::Off)
@@ -233,6 +241,22 @@ bool effect(const Node* n, model::EffectSlot& slot, Unit unit)
         changed = true;
     }
     return changed;
+}
+
+// The step locks of a TRANSIENT that came from SP-16 APP: its knob 5 (MIX) is knob 6 here, and its knob 6 (CLIP) is an
+// option here, which no lock reaches.
+void moveTransientLocks(model::Scene& scene, int track, int unit)
+{
+    const auto mix = model::fxLockSlot(unit, 4), clip = model::fxLockSlot(unit, 5);
+    for (auto& pattern : scene.patterns)
+    {
+        const auto ours = [&](const model::StepLock& l) { return l.track == track; };
+        std::erase_if(pattern.locks, [&](const model::StepLock& l) { return ours(l) && l.slot == clip; });
+        for (auto& l : pattern.locks)
+            if (ours(l) && l.slot == mix)
+                l.slot = clip;
+        std::sort(pattern.locks.begin(), pattern.locks.end(), model::StepLock::before);
+    }
 }
 
 std::string modulationTarget(int id)
@@ -625,6 +649,7 @@ int restoreTristanInline(const Node& stock, model::Project& p)
         applied += effect(child(&source, "MasterFx"), scene.masterFx, Unit::Bus);
         applied += effect(child(&source, "SendFx"), scene.sendFx, Unit::Bus);
         applied += restoreFollow(source, scene.follow);
+        std::vector<std::pair<int, int>> transients; // (track, insert) set to SP-16 APP's TRANSIENT
         for (const auto& t : source.children)
         {
             if (indexed(t, "PatternData", base::kPatterns))
@@ -640,15 +665,24 @@ int restoreTristanInline(const Node& stock, model::Project& p)
             }
             if (! indexed(t, "TrackData", base::kTracks))
                 continue;
-            auto& track = scene.tracks[static_cast<std::size_t>(*splitSuffix(t.type).second)];
+            const int trackIndex = *splitSuffix(t.type).second;
+            auto& track = scene.tracks[static_cast<std::size_t>(trackIndex)];
             if (const auto tap = string(child(&t, "SendData"), "sp16SendMode"); tap == "PRE" || tap == "POST")
             {
                 track.send.postFader = tap == "POST";
                 ++applied;
             }
-            applied += effect(child(&t, "InsertFx0"), track.insertFx[0], Unit::Insert);
-            applied += effect(child(&t, "InsertFx1"), track.insertFx[1], Unit::Insert);
-            applied += effect(child(&t, "InsertFx2"), track.insertFx[2], Unit::Extension);
+            const auto insert = [&](std::string_view node, int unit, Unit kind)
+            {
+                auto& slot = track.insertFx[static_cast<std::size_t>(unit)];
+                const bool set = effect(child(&t, node), slot, kind);
+                if (set && slot.type == model::EffectType::Transient)
+                    transients.emplace_back(trackIndex, unit);
+                return set;
+            };
+            applied += insert("InsertFx0", 0, Unit::Insert);
+            applied += insert("InsertFx1", 1, Unit::Insert);
+            applied += insert("InsertFx2", 2, Unit::Extension);
             const auto* lfo = child(&t, "LfoData");
             if (property(lfo, "ampDecay") != nullptr || property(lfo, "ampSustain") != nullptr)
             {
@@ -751,6 +785,8 @@ int restoreTristanInline(const Node& stock, model::Project& p)
             applied += controls(child(midi, "Sp16MidiCc4Data"), track.midi.cc4, track.midi.cc4Bypass);
             applied += midiFx(child(&t, "Sp16MidiFx"), track);
         }
+        for (const auto& [track, unit] : transients)
+            moveTransientLocks(scene, track, unit);
     }
     return applied;
 }

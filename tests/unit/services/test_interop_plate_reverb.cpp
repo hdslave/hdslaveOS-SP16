@@ -5,8 +5,8 @@
 #include "base/Sha256.h"
 #include "services/interop/sp16/Exporter.h"
 #include "services/interop/sp16/ProjectSidecar.h"
-#include "services/interop/sp16/TristanSidecar.h"
 #include "services/store/ModelCodec.h"
+#include "services/universal/sp16app/TristanSidecar.h"
 
 #include <catch_amalgamated.hpp>
 

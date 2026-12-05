@@ -1,0 +1,8 @@
+# UNIVERSAL PROJECT LOADING: the revision of each other app whose projects this app's rules read (README.md beside this
+# file). tools/universal-drift.py lists what changed in the watched paths since the pin; --bump APP moves the pin after
+# the rules were checked against the new revision.
+# source: "remote NAME URL" (a fetch-only remote of this checkout) or "env VARIABLE" (the path of a local checkout).
+# app	rules	source	ref	pin	watched
+freesp16	sources/Freesp16.cpp sources/Freesp16Family.cpp Sources.cpp Detect.cpp	remote freesp16 https://github.com/freesp16/freesp16.git	freesp16/main	fe6a817a11167d9f4639e83db6141febd71a2e9d	README.md src/model src/services/store src/fx/knobs src/fx/EffectRegistryOrder.h src/fx/EffectRegistryOrder.cpp src/app/views/frame/ProjectViews.cpp
+livesp16	sources/LiveSp16.cpp sources/Freesp16Family.cpp Sources.cpp Detect.cpp	remote livesp16 https://github.com/labestiaroot/livesp16.git	livesp16/main	a2a78f86df746b1b5169c3b6dab799ea27aaa85f	README.md src/model src/services/store src/fx/knobs src/fx/EffectRegistryOrder.h src/fx/EffectRegistryOrder.cpp src/app/views/frame/ProjectViews.cpp src/platform/shared/system src/platform/imx6/system
+sp16-app	sp16app/TristanSidecar.cpp	env SP16_APP_CHECKOUT	HEAD	291d56fb71146b71ee1cad80e4e679568e00809e	.

@@ -3,8 +3,8 @@
 #include "base/Sha256.h"
 #include "base/os/File.h"
 #include "services/interop/sp16/ProjectSidecar.h"
-#include "services/interop/sp16/TristanSidecar.h"
 #include "services/store/ModelCodec.h"
+#include "services/universal/sp16app/TristanSidecar.h"
 
 #include <map>
 #include <optional>

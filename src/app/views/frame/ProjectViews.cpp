@@ -21,8 +21,12 @@
 #include "model/Project.h"
 #include "services/interop/sp16/StockPackage.h"
 #include "services/library/Locations.h"
+#include "services/store/AtomicWriter.h"
+#include "services/universal/Universal.h"
 
 #include "base/Limits.h"
+#include "base/Log.h"
+#include "base/os/Process.h"
 
 #include <algorithm>
 #include <chrono>
@@ -76,6 +80,8 @@ public:
             out.push_back(std::move(pkg));
         for (auto& stock : stockOnVolumes(now)) // the stock disk's and sticks' projects and packages (PRJ-060)
             out.push_back(std::move(stock));
+        for (auto& other : otherApps(now)) // freesp16's and LiveSP16's projects (UNIVERSAL PROJECT LOADING)
+            out.push_back(std::move(other));
         if (sort == ProjectSort::Modified)
             std::stable_sort(out.begin(), out.end(),
                              [](const auto& a, const auto& b) { return a.modifiedKey > b.modifiedKey; });
@@ -121,6 +127,8 @@ public:
             return openPackage(entry, std::move(progress), std::move(done));
         if (entry.foreign && pj::extensionIs(entry.path, ".prj"))
             return openStock(entry, std::move(progress), std::move(done));
+        if (entry.foreign && pj::extensionIs(entry.path, services::store::AtomicWriter::kBundleExtension))
+            return openOther(entry, std::move(progress), std::move(done));
         const fs::path path = entry.path.empty() ? pj::bundleFor(doc_.projectsDir(), entry.name) : fs::path(entry.path);
         std::error_code ec;
         if (! fs::is_directory(path, ec))
@@ -330,6 +338,72 @@ private:
             }
         }
         return out;
+    }
+
+    // Where the other apps' data folders may be (services/universal knows their names under it): the boot menu's
+    // stick, every volume of stockVolumes(), and the folders above this app's data folder (a desktop build keeps the
+    // apps side by side). A folder found twice is listed once.
+    std::vector<fs::path> otherAppRoots() const
+    {
+        std::vector<fs::path> roots;
+        if (const auto stick = base::os::environment("BOOTMENU_STICK"); stick && ! stick->empty())
+            roots.emplace_back(*stick);
+        for (const auto& v : stockVolumes())
+            roots.emplace_back(v.mountPoint);
+        auto up = doc_.projectsDir().parent_path(); // the data folder
+        for (int level = 0; level < kOtherAppLevels && up.has_relative_path(); ++level, up = up.parent_path())
+            roots.push_back(up);
+        return roots;
+    }
+    static constexpr int kOtherAppLevels = 3; // <stick>/<app>-data/<app>/Projects: the stick is three above
+
+    // The projects freesp16 and LiveSP16 saved, as reference entries with their app's badge: OPEN imports one as a new
+    // project (openOther); the other app's bundle is never written.
+    std::vector<ProjectEntry> otherApps(std::int64_t now) const
+    {
+        namespace uni = services::universal;
+        std::vector<ProjectEntry> out;
+        const auto roots = otherAppRoots();
+        for (const auto& o : uni::otherAppProjects(roots, doc_.projectsDir()))
+        {
+            ProjectEntry e;
+            e.name = o.name;
+            e.modifiedKey = o.modifiedSeconds;
+            e.modified = pj::modifiedText(o.modifiedSeconds, now);
+            e.path = o.path.string();
+            e.foreign = true;
+            e.external = true; // the badge names the app the project belongs to
+            e.location = std::string(uni::badge(o.app));
+            out.push_back(std::move(e));
+        }
+        return out;
+    }
+
+    // OPEN of another app's project (UNIVERSAL PROJECT LOADING): copied into a new bundle, converted there by that
+    // app's rules and opened. The copy's source/universal-import.txt lists what was lost or approximated.
+    void openOther(const ProjectEntry& entry, std::function<void(float)> progress,
+                   std::function<void(bool, std::string, std::vector<std::string>)> done)
+    {
+        if (progress)
+            progress(0.0f);
+        const auto bundle = newBundle(entry.name);
+        services::universal::ImportOptions options;
+        options.roots = sampleRoots();
+        const auto im = services::universal::importBundle(entry.path, bundle, options);
+        base::Result<void> r;
+        if (! im)
+            r = base::Result<void>::failure(im.error().message, im.error().detail);
+        else
+        {
+            APP_LOG_INFO("project", "imported %s: %s", entry.path.c_str(), im.value().summary().c_str());
+            r = doc_.open(bundle);
+        }
+        if (progress)
+            progress(1.0f);
+        ++revision_;
+        if (! r)
+            return done(false, r.error().message, {});
+        done(true, {}, missingSamples());
     }
 
     // A free bundle name for an import: "<name>", "<name> 2", …

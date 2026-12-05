@@ -27,3 +27,6 @@ git diff 9e6190e5..livesp16/main -- src tests
 
 Use the last reviewed revision for the next comparison. Apply the relevant changes individually and run the focused
 tests, lint, and the ARM/glibc build for unit code. Record what was applied and update the revision above.
+
+Projects saved by LiveSP16 and freesp16 are read by UNIVERSAL PROJECT LOADING. Their project format is tracked apart
+from the core sync, with its own revisions, in [src/services/universal](src/services/universal/README.md).

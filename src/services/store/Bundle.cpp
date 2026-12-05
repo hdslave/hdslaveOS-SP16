@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstdio>
 #include <map>
+#include <optional>
 #include <system_error>
 
 namespace services::store
@@ -99,6 +100,12 @@ struct Chunk
 };
 } // namespace
 
+bool writtenByThisApp(const cbor::Value& entry) noexcept
+{
+    const auto* writer = entry.isMap() ? entry.find(kEntryWriterKey) : nullptr;
+    return writer != nullptr && writer->isText() && writer->asText() == kWriter;
+}
+
 std::uint32_t crc32c(std::span<const std::byte> bytes) noexcept
 {
     static const auto table = []
@@ -137,11 +144,13 @@ Result<void> saveBundle(const model::Project& project, const fs::path& bundle, c
             old = std::move(m.value());
             haveOld = true;
         }
+    // A chunk another app (or a build before the writer mark) wrote is rewritten from the open project, so every chunk
+    // of a bundle this app saved carries the mark (services/universal tells the others apart by it).
     const auto carried = [&](std::string_view file)
     {
         const auto* e = haveOld ? old.find(file) : nullptr;
         std::error_code ec;
-        return e != nullptr && fs::file_size(bundle / file, ec) == e->size && ! ec;
+        return e != nullptr && writtenByThisApp(e->raw) && fs::file_size(bundle / file, ec) == e->size && ! ec;
     };
 
     std::vector<Chunk> chunks;
@@ -178,7 +187,10 @@ Result<void> saveBundle(const model::Project& project, const fs::path& bundle, c
     {
         if (auto r = writer.writeFile(c.file, view(c.bytes)); ! r)
             return r;
-        entries.push_back({c.file, c.schema, c.bytes.size(), crc32c(view(c.bytes)), {}});
+        cbor::Value mark(cbor::Map {});
+        mark.set(kEntryWriterKey, kWriter);
+        mark.set(kEntryWriterRevisionKey, kWriterRevision);
+        entries.push_back({c.file, c.schema, c.bytes.size(), crc32c(view(c.bytes)), std::move(mark)});
     }
     for (const auto& [file, bytes] : options.extraFiles)
         if (auto r = writer.writeFile(file, view(bytes)); ! r)
@@ -248,19 +260,24 @@ Result<OpenedProject> openBundle(const fs::path& bundle, const OpenOptions& opti
     // back to palette colour 0 is stored as "nothing", and must not reopen with newProject()'s colour).
     out.project = std::make_unique<model::Project>();
 
-    // One chunk into its target, with its own report (chunks decode in parallel).
+    // One chunk into its target, with its own report (chunks decode in parallel). A chunk without this app's writer mark
+    // goes to the adapter first (services/universal): its bytes are kept and decoded again once the adapter has seen
+    // every such chunk and decided what wrote them, so no more than one chunk's tree is held per thread.
     struct Part
     {
         DecodeReport report;
         std::string newer; // the chunk's schema is newer than this build
+        cbor::Bytes held;  // a foreign chunk's bytes, for the second pass
+        bool foreign = false;
     };
-    const auto load = [&](std::string_view file, int knownSchema, const std::string& path, auto& target, Part& part)
+    const auto read = [&](std::string_view file, int knownSchema, const std::string& path,
+                          Part& part) -> std::optional<cbor::Value>
     {
         const auto* e = m.find(file);
         if (e == nullptr)
         {
             part.report.warn(path, std::string(file) + " is missing (defaults kept)");
-            return;
+            return std::nullopt;
         }
         if (e->schema > knownSchema)
             part.newer = std::string(file) + " schema " + std::to_string(e->schema);
@@ -268,7 +285,7 @@ Result<OpenedProject> openBundle(const fs::path& bundle, const OpenOptions& opti
         if (! bytes)
         {
             part.report.warn(path, std::string(file) + " cannot be read (defaults kept): " + bytes.error().detail);
-            return;
+            return std::nullopt;
         }
         if (bytes.value().size() != e->size || crc32c(bytes.value()) != e->crc)
             part.report.warn(path, std::string(file) + " does not match its checksum (damaged)");
@@ -276,32 +293,77 @@ Result<OpenedProject> openBundle(const fs::path& bundle, const OpenOptions& opti
         if (! v)
         {
             part.report.warn(path, std::string(file) + " is damaged (defaults kept): " + v.error().detail);
-            return;
+            return std::nullopt;
         }
+        if (options.adapter != nullptr && ! writtenByThisApp(e->raw))
+        {
+            part.foreign = true;
+            part.held = std::move(bytes.value());
+        }
+        return std::move(v.value());
+    };
+    const auto load = [&](int chunk, std::string_view file, int knownSchema, const std::string& path, auto& target,
+                          Part& part)
+    {
+        auto v = read(file, knownSchema, path, part);
+        if (! v)
+            return;
+        if (part.foreign)
+            options.adapter->observe(chunk, *v);
+        else
+        {
+            if (options.adapter != nullptr)
+                options.adapter->marked(chunk);
+            fromCbor(*v, target, part.report, path);
+        }
+    };
+    const auto convert = [&](int chunk, const std::string& path, auto& target, Part& part)
+    {
+        if (! part.foreign)
+            return;
+        auto v = cbor::decode(part.held);
+        part.held = {};
+        if (! v)
+            return; // decoded once already: cannot fail
+        options.adapter->convert(chunk, v.value());
         fromCbor(v.value(), target, part.report, path);
     };
 
     // project.cbor first (it is small), then the scenes, each into its own Scene, on up to `threads` threads.
     std::array<Part, 1 + base::kScenes> parts {};
-    load(kProjectChunk, kProjectSchema, "", *out.project, parts[0]);
+    load(-1, kProjectChunk, kProjectSchema, "", *out.project, parts[0]);
+    const auto sceneLoop = [&](auto&& each)
+    {
+        std::atomic<int> next {0};
+        const auto work = [&]
+        {
+            for (int s; (s = next.fetch_add(1)) < base::kScenes;)
+                each(s, "scenes[" + std::to_string(s) + "]", out.project->scenes[static_cast<std::size_t>(s)],
+                     parts[static_cast<std::size_t>(s) + 1]);
+        };
+        const int threads = std::clamp(options.threads > 0 ? options.threads : base::os::coreCount(), 1, 4);
+        std::vector<base::os::Thread> helpers;
+        for (int i = 1; i < threads; ++i)
+            if (auto t = base::os::Thread::start({.name = "open"}, work))
+                helpers.push_back(std::move(t.value()));
+        work();
+        for (auto& h : helpers)
+            h.join();
+    };
+    sceneLoop([&](int s, const std::string& path, model::Scene& scene, Part& part)
+              { load(s, sceneChunkName(s), kSceneSchema, path, scene, part); });
+    const bool anyForeign = std::any_of(parts.begin(), parts.end(), [](const Part& p) { return p.foreign; });
+    if (anyForeign)
+    {
+        options.adapter->decide();
+        convert(-1, "", *out.project, parts[0]);
+        sceneLoop([&](int s, const std::string& path, model::Scene& scene, Part& part) { convert(s, path, scene, part); });
+    }
     // Schema 1 kept SWING as 50–75 (50 = straight, the default, so never stored): now the shown 0–75.
     if (const auto* e = m.find(kProjectChunk); e != nullptr && e->schema < 2 && out.project->settings.swing > 0)
         out.project->settings.swing = std::max(0, 2 * (out.project->settings.swing - 50));
-    std::atomic<int> next {0};
-    const auto work = [&]
-    {
-        for (int s; (s = next.fetch_add(1)) < base::kScenes;)
-            load(sceneChunkName(s), kSceneSchema, "scenes[" + std::to_string(s) + "]",
-                 out.project->scenes[static_cast<std::size_t>(s)], parts[static_cast<std::size_t>(s) + 1]);
-    };
-    const int threads = std::clamp(options.threads > 0 ? options.threads : base::os::coreCount(), 1, 4);
-    std::vector<base::os::Thread> helpers;
-    for (int i = 1; i < threads; ++i)
-        if (auto t = base::os::Thread::start({.name = "open"}, work))
-            helpers.push_back(std::move(t.value()));
-    work();
-    for (auto& h : helpers)
-        h.join();
+    if (anyForeign)
+        options.adapter->finish(*out.project);
 
     for (auto& part : parts)
     {

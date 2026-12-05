@@ -5,12 +5,12 @@
 #include "services/interop/sp16/PrjBundle.h"
 #include "services/interop/sp16/ProjectSidecar.h"
 #include "services/interop/sp16/StockDisk.h"
-#include "services/interop/sp16/TristanSidecar.h"
 #include "services/library/AudioFile.h"
 #include "services/library/FileOps.h"
 #include "services/store/AtomicWriter.h"
 #include "services/store/Autosave.h"
 #include "services/store/Bundle.h"
+#include "services/universal/sp16app/TristanSidecar.h"
 
 #include <algorithm>
 #include <fstream>

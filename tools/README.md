@@ -10,6 +10,7 @@ run everything from the repository root.
 | `launch-transition/` | the VHS transition a launcher can play while hdslaveOS-SP16 starts, and the first-frame handoff (`README.md`; C, built for its test only) |
 | `prj-dump/` | reference project reader / synthesiser (the interop tests' fixtures) |
 | `sixteen-dump/` | canonical JSON dump of a project (C++, built by `tools/CMakeLists.txt`) |
+| `universal-drift.py` | UNIVERSAL PROJECT LOADING: what changed in freesp16, LiveSP16 and SP-16 APP since the revisions in `src/services/universal/upstreams.tsv` (`--fetch`, `--bump APP`; [guide](../src/services/universal/README.md#when-another-app-changes)) |
 | `quick-tests.py` | the quick check: builds and runs only the tests a change touches (`--list` shows which, `--help` how they are chosen); the full suite stays `ctest --preset <preset>` |
 | `stick-package.py`, `bundled-plugins.tsv`, `bundled-bootmenu.tsv` | build the app executable, stick ZIP with the pinned VHS boot menu and four pinned CLAP releases, and checksums through `scripts/stick-package.sh` |
 

@@ -3,8 +3,8 @@
 #include "base/Sha256.h"
 #include "model/LfoLaw.h"
 #include "services/interop/sp16/StockIR.h"
-#include "services/interop/sp16/TristanSidecar.h"
 #include "services/store/ModelCodec.h"
+#include "services/universal/sp16app/TristanSidecar.h"
 
 #include <algorithm>
 #include <cmath>

@@ -5,7 +5,7 @@
 #include "services/interop/sp16/Exporter.h"
 #include "services/interop/sp16/ProjectSidecar.h"
 #include "services/interop/sp16/StockPackage.h"
-#include "services/interop/sp16/TristanSidecar.h"
+#include "services/universal/sp16app/TristanSidecar.h"
 
 #include "InteropCompare.h"
 #include "InteropFixtures.h"

@@ -4,6 +4,7 @@
 #include "model/Project.h"
 #include "services/store/AtomicWriter.h"
 #include "services/store/Bundle.h"
+#include "services/universal/Universal.h"
 
 #include <system_error>
 
@@ -26,6 +27,17 @@ void dropFresh(bool wasFresh, const fs::path& bundle)
     std::error_code ec;
     if (wasFresh)
         fs::remove_all(bundle, ec);
+}
+// Every open goes through UNIVERSAL PROJECT LOADING (services/universal): a part another app wrote (freesp16,
+// LiveSP16) is read by that app's rules, and a project of this app's is read as it is. What was converted goes to the
+// log; the next save writes it as this app's.
+base::Result<store::OpenedProject> openAny(const fs::path& bundle)
+{
+    services::universal::OpenAdapter adapter(services::universal::appOfFolder(bundle));
+    auto opened = store::openBundle(bundle, {.adapter = &adapter});
+    if (opened && adapter.report().converted())
+        APP_LOG_INFO("doc", "%s: %s", bundle.filename().string().c_str(), adapter.report().summary().c_str());
+    return opened;
 }
 // A standby's failed write: `what` for the screen, the cause for the log.
 base::Result<void> standbyFailure(const char* what, const base::Error& e)
@@ -76,7 +88,7 @@ std::vector<std::string> Document::start(double nowMs)
     }
     if (auto r = resume_.beginLoad(); ! r)
         log.push_back(r.error().message);
-    auto opened = store::openBundle(d.source);
+    auto opened = openAny(d.source);
     resume_.endLoad(opened.ok());
     if (! opened)
     {
@@ -96,7 +108,7 @@ std::vector<std::string> Document::start(double nowMs)
     for (const auto& w : opened.value().report.warnings)
         log.push_back(w);
     if (d.newerAutosave)
-        if (auto copy = store::openBundle(*d.newerAutosave); copy.ok())
+        if (auto copy = openAny(*d.newerAutosave); copy.ok())
         {
             bus_.replaceProject(std::move(copy.value().project));
             bus_.markModified(edit::DirtyChunks::all());
@@ -127,7 +139,7 @@ void Document::newProject()
 
 base::Result<void> Document::open(const fs::path& bundle)
 {
-    auto opened = store::openBundle(bundle);
+    auto opened = openAny(bundle);
     if (! opened)
         return base::Result<void>::failure(opened.error().message, opened.error().detail);
     readOnly_ = opened.value().readOnly;
