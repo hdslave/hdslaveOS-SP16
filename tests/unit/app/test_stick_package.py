@@ -78,7 +78,8 @@ class PackageTest(unittest.TestCase):
             hashlib.sha256(image).hexdigest(), BOOT_SOURCE, hashlib.sha256(self.boot_source).hexdigest(),
             app_name, app_id]) + "\n")
 
-    def set_release(self, extra=(), license=True, clap_path="Plugins/Test.clap", docs_folder="", docs_root="Plugins"):
+    def set_release(self, extra=(), license=True, clap_path="Plugins/Test.clap", docs_folder="", docs_root="Plugins",
+                    licenses_sha256=None):
         contents = [(clap_path, self.clap), (f"{docs_root}/Test-docs/README.md", b"Plug-in instructions")]
         if license:
             contents.append((docs_root + self.license_path[len("Plugins"):], self.license_text))
@@ -90,8 +91,10 @@ class PackageTest(unittest.TestCase):
         self.asset.write_bytes(body)
         fields = ["Test", "1.0", "owner/test", "v1.0", self.asset.name,
                   hashlib.sha256(body).hexdigest(), hashlib.sha256(self.clap).hexdigest()]
-        if docs_folder:
+        if docs_folder or licenses_sha256 is not None:
             fields.append(docs_folder)
+        if licenses_sha256 is not None:
+            fields.append(licenses_sha256)
         self.pins.write_text("\t".join(fields) + "\n")
 
     def package(self, app):
@@ -323,6 +326,39 @@ class PackageTest(unittest.TestCase):
             shared_license = "PluginDocs" + self.license_path[len("Plugins"):]
             self.assertEqual(archive.read(shared_license), self.license_text)
             self.assertIn(shared_license, archive.read(f"{DOCS}/PLUGINS.txt").decode().splitlines())
+
+    def test_pinned_release_notices(self):
+        path = "PluginDocs/Test-docs/LICENSES.txt"
+        notices = b"MIT and font notices"
+        digest = hashlib.sha256(notices).hexdigest()
+        self.set_release(extra=[(path, notices)], license=False, docs_folder="Test-docs",
+                         docs_root="PluginDocs", licenses_sha256=digest)
+        result = self.package(app_elf())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with zipfile.ZipFile(self.output / ZIP_NAME) as archive:
+            self.assertEqual(archive.read(path), notices)
+            self.assertIn(path, archive.read(f"{DOCS}/PLUGINS.txt").decode().splitlines())
+            self.assertIn("installs Test in Plugins/", archive.read(f"{DOCS}/INSTALL.txt").decode())
+
+    def test_release_notices_require_matching_pin_and_path(self):
+        path = "PluginDocs/Test-docs/LICENSES.txt"
+        notices = b"MIT and font notices"
+        digest = hashlib.sha256(notices).hexdigest()
+        for label, extra, folder, pin, hdslave, message in [
+            ("unlisted", [(path, notices)], "Test-docs", None, False, "hdslave Plug-in License"),
+            ("absent", [], "Test-docs", digest, True, path),
+            ("changed", [(path, b"changed")], "Test-docs", digest, True, "does not match its SHA-256 pin"),
+            ("wrong folder", [(path, notices)], "Other-docs", digest, False, "Other-docs/LICENSES.txt"),
+            ("missing folder", [(path, notices)], "", digest, False, "requires a docs folder"),
+            ("bad hash", [(path, notices)], "Test-docs", digest[:-1], False, "requires a docs folder"),
+        ]:
+            with self.subTest(label=label):
+                self.set_release(extra=extra, license=hdslave, docs_folder=folder,
+                                 docs_root="PluginDocs", licenses_sha256=pin)
+                result = self.package(app_elf())
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertFalse(self.output.exists())
 
     def test_refuses_invalid_plugin_release(self):
         symlink = zipfile.ZipInfo("Plugins/Test-docs/link")

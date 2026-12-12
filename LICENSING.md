@@ -17,7 +17,9 @@ source revision for an older release.
   The stick package installs that patched menu as `autoexec.bin`, with the [GPL text](licenses/BOOTMENU-LICENSE.txt)
   and a `BOOTMENU.txt` that links its corresponding source archive. Each release carries that archive.
 - Third-party components keep the licenses listed in [THIRD_PARTY.md](THIRD_PARTY.md).
-- The four bundled CLAP plug-ins are separate programs under the [hdslave Plug-in License](LICENSE-hdslave-plugins.txt).
+- The bundled CLAP plug-ins are separate programs. Anvil, Cortex Filter, Reverie and Slink use the
+  [hdslave Plug-in License](LICENSE-hdslave-plugins.txt). Kerf's code is MIT licensed. Its
+  [license file](https://github.com/hdslave/kerf/blob/v0.6.4/release-docs/LICENSES.txt) also covers the Inter font.
 
 Each sampler release includes the corresponding DriftOS source archive, with the build scripts, editable
 resources, and license notices. See [LICENSE](LICENSE) for source obligations when distributing

@@ -44,7 +44,11 @@ generated signals run through those models; nothing firmware-derived is loaded (
 
 ## Bundled SP-16 plug-ins
 
-Anvil, Cortex Filter, Reverie, and Slink run as separate CLAP plug-ins. Their SP-16 releases use the
-[hdslave Plug-in License](LICENSE-hdslave-plugins.txt). The stick ZIP includes each original binary,
-documentation, and third-party notices in `Plugins/`. The release assets and their SHA-256 pins are in
+Anvil, Cortex Filter, Reverie and Slink use the [hdslave Plug-in License](LICENSE-hdslave-plugins.txt).
+Kerf's code uses the MIT license and its Inter font uses the SIL Open Font License 1.1.
+The stick ZIP keeps Kerf's [original notices](https://github.com/hdslave/kerf/blob/v0.6.4/release-docs/LICENSES.txt)
+in `PluginDocs/hdslave Kerf-docs/LICENSES.txt`.
+
+Each plug-in runs as a separate CLAP module. The original binaries go in `Plugins/` and their manuals and
+licenses go in `PluginDocs/`. The release assets and their SHA-256 pins are in
 [tools/bundled-plugins.tsv](tools/bundled-plugins.tsv).

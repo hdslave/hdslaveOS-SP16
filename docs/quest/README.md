@@ -99,7 +99,7 @@ Add samples on a computer: copy WAV or AIFF files into `driftos-data/driftos/Sam
 - **Apps side by side.** Each app on a stick keeps its own projects and settings, so DriftOS and freesp16 can share one.
 - **Coming from hdslaveOS-SP16.** Back up the stick and use Setup. The bundled boot menu can reuse your old library and settings; Setup keeps an unrecognized boot menu unless you explicitly choose to replace it. See the [upgrade guide](../../README.md#upgrade-an-hdslaveos-sp16-stick).
 - **Updates.** Reopen DriftOS Setup with the stick connected, review and confirm the newer release. Setup will skip files that already match and keep custom files by default.
-- **Plug-ins on the stick.** Put a plug-in's ARM build in `Plugins/`, a `.clap` file or a whole `.lv2` bundle. Four hdslave plug-ins come with the ZIP.
+- **Plug-ins on the stick.** Put a plug-in's ARM build in `Plugins/`, a `.clap` file or a whole `.lv2` bundle. Five hdslave plug-ins come with the ZIP.
 - **Stock work comes along.** FILES opens the SP-16's internal sampler folder, so projects and samples made with the stock software open in DriftOS.
 - **No sleep with the stick in.** The boot stick counts as a connected USB device, so AUTO STANDBY waits while it is inserted.
 - **Keep a spare.** Your projects, samples and settings live on the stick. Copy the whole stick to a computer from time to time.
@@ -240,7 +240,7 @@ Six places need something to fill them. DriftOS adds seventeen effects to the st
 
 > Play a synth instead of a sample.
 
-<img src="img/plugins.svg" alt="Four plug-in cartridges named Anvil, Cortex Filter, Reverie and Slink take turns sliding into a PLUGIN track or a PLUGIN FX slot." width="100%">
+<img src="img/plugins.svg" alt="Anvil, Kerf, Reverie and Slink slide into a PLUGIN track. Cortex Filter slides into a PLUGIN FX slot." width="100%">
 
 *Illustration.* Plug-ins are files in a folder on the stick, not cartridges. The idea is the same.
 
@@ -258,12 +258,13 @@ Six places need something to fill them. DriftOS adds seventeen effects to the st
 
 *Screenshot.* The TRACK TYPE list, with PLUGIN and EXTERNAL SYNTH after the three types DriftOS shares with stock.
 
-**Four plug-ins bundled on the stick**
+**Five plug-ins bundled on the stick**
 
 | Plug-in | What it is |
 | --- | --- |
 | **Anvil** | Percussion synth |
 | **Cortex Filter** | Stereo filter effect |
+| **Kerf** | Monophonic subtractive synth |
 | **Reverie** | Pad and chord synth |
 | **Slink** | Acid bass synth and step sequencer |
 

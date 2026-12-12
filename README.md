@@ -721,17 +721,20 @@ in seconds. DriftOS does not configure PTP or verify clock lock.
 
 ## Install CLAP plug-ins
 
-Stick packages built from this revision install the four SP-16 CLAP plug-ins below in `Plugins/`. You can also install an individual release on an existing stick.
+Stick packages built from this revision install the five SP-16 CLAP plug-ins below in `Plugins/`. You can also install an individual release on an existing stick.
 
 | Plug-in | SP-16 release | Type |
 |---|---|---|
 | Anvil | [0.11.5](https://github.com/hdslave/hdslave-Anvil-Synth/releases/tag/v0.11.5) | Percussion synth |
 | Cortex Filter | [0.3.10](https://github.com/hdslave/hdslave-Cortex-Filter/releases/tag/v0.3.10) | Stereo filter effect |
+| Kerf | [0.6.4](https://github.com/hdslave/kerf/releases/tag/v0.6.4) | Monophonic subtractive synth |
 | Reverie | [0.4.4-sp16.29](https://github.com/hdslave/hdslave-Reverie-Synth/releases/tag/sp16-v0.4.4-sp16.29) | Pad and chord synth |
 | Slink | [0.9.28](https://github.com/hdslave/hdslave-Slink-Synth/releases/tag/v0.9.28) | Acid bass synth and step sequencer |
 
-The stick ZIP puts their original documentation and [hdslave Plug-in License](LICENSE-hdslave-plugins.txt)
-in `PluginDocs/` at the stick root, with one folder per plug-in. The pickers discover plug-ins under `Plugins/`.
+The stick ZIP puts each plug-in's documentation and licenses in its own folder under `PluginDocs/`.
+[Kerf](https://github.com/hdslave/kerf/blob/v0.6.4/release-docs/LICENSES.txt) uses the MIT license for its code.
+The other four use the [hdslave Plug-in License](LICENSE-hdslave-plugins.txt).
+The pickers discover plug-ins under `Plugins/`.
 `driftos-data/driftos-docs/PLUGINS.txt` lists the bundled versions and license paths.
 To add a compatible SP-16 plug-in, install its ARM build in `Plugins/` at the root of the stick. On Linux,
 install the CLAP build for your desktop architecture.

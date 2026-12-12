@@ -107,13 +107,17 @@ def read_pins(path: pathlib.Path) -> list[dict[str, str]]:
             continue
         fields = line.split("\t")
         count = len(PIN_COLUMNS)
-        if len(fields) not in (count, count + 1) or any(not field for field in fields[:count]):
-            raise Refused(f"{path}:{number}: expected {', '.join(PIN_COLUMNS)} and optional docs_folder")
+        if len(fields) not in (count, count + 1, count + 2) or any(not field for field in fields[:count]):
+            raise Refused(f"{path}:{number}: expected {', '.join(PIN_COLUMNS)} and optional docs_folder, licenses_sha256")
         pin = dict(zip(PIN_COLUMNS, fields))
         docs_folder = fields[count] if len(fields) > count else ""
         if docs_folder and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_. -]*-docs", docs_folder):
             raise Refused(f"{path}:{number}: invalid docs folder {docs_folder!r}")
         pin["docs_folder"] = docs_folder
+        if len(fields) == count + 2:
+            if not docs_folder or not re.fullmatch(r"[0-9a-f]{64}", fields[-1]):
+                raise Refused(f"{path}:{number}: LICENSES.txt requires a docs folder and SHA-256")
+            pin["licenses_sha256"] = fields[-1]
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", pin["repository"]):
             raise Refused(f"{path}:{number}: invalid GitHub repository")
         if not all(re.fullmatch(r"[A-Za-z0-9_.-]+", pin[key]) for key in ("tag", "asset")):
@@ -187,8 +191,7 @@ def reserve_plugin_path(parts: list[str], directory: bool, used: dict[str, tuple
         used[key] = (prefix, is_folder)
 
 
-def add_plugins(files: dict[str, tuple[bytes, int]]) -> str:
-    pins = read_pins(pathlib.Path(os.environ.get("PINS") or ROOT / "tools" / "bundled-plugins.tsv"))
+def add_plugins(files: dict[str, tuple[bytes, int]], pins: list[dict[str, str]]) -> str:
     local = pathlib.Path(os.environ["PLUGINS_FROM"]) if os.environ.get("PLUGINS_FROM") else None
     cache = ROOT / "build" / "plugins"
     license_text = (ROOT / "LICENSE-hdslave-plugins.txt").read_bytes()
@@ -197,6 +200,8 @@ def add_plugins(files: dict[str, tuple[bytes, int]]) -> str:
     for pin in pins:
         name = pin["plugin"]
         docs_folder = pin["docs_folder"]
+        licenses_sha = pin.get("licenses_sha256")
+        required = f"{PLUGIN_DOCS}/{docs_folder}/LICENSES.txt" if licenses_sha else "the hdslave Plug-in License"
         data = fetch_release(pin, local, cache)
         clap = None
         license_path = None
@@ -239,11 +244,15 @@ def add_plugins(files: dict[str, tuple[bytes, int]]) -> str:
                             target = [PLUGIN_DOCS, *parts[1:]]
                             reserve_plugin_path(target, False, used, name)
                             path = "/".join(target)
-                if parts[-1] == "LICENSE-hdslave-plugin.txt" and body == license_text:
+                if licenses_sha and path == required:
+                    if hashlib.sha256(body).hexdigest() != licenses_sha:
+                        raise Refused(f"{name}: LICENSES.txt does not match its SHA-256 pin")
+                    license_path = path
+                elif not licenses_sha and parts[-1] == "LICENSE-hdslave-plugin.txt" and body == license_text:
                     license_path = path
                 files[path] = (body, 0o755 if path == clap else 0o644)
         if clap is None or license_path is None:
-            raise Refused(f"{name}: release must contain a CLAP binary and the hdslave Plug-in License")
+            raise Refused(f"{name}: release must contain a CLAP binary and {required}")
         if relocate_legacy and (support_folder != docs_folder or clap.startswith(f"Plugins/{docs_folder}/")):
             raise Refused(f"{name}: expected a separate Plugins/{docs_folder}/ documentation folder")
         lines += [f"{name} {pin['version']}",
@@ -344,8 +353,9 @@ NOTICES = {
 }
 
 
-def install_text(ident: dict) -> str:
+def install_text(ident: dict, pins: list[dict[str, str]]) -> str:
     name, display, version = ident["NAME"], ident["DISPLAY_NAME"], ident["VERSION"]
+    plugins = ", ".join(pin["plugin"] for pin in pins)
     repo = "https://github.com/hdslave/DriftOS"
     github_repo = os.environ.get("GITHUB_REPOSITORY", "hdslave/DriftOS")
     build_repo = f"https://github.com/{github_repo}"
@@ -367,7 +377,7 @@ choose Recover update before booting the SP-16. Unknown boot menus and conflicti
 For offline setup, choose Use a downloaded ZIP with this stick ZIP and its matching SHA-256 file.
 
 For manual installation on an empty, backed-up FAT32 USB stick, unzip this archive at its root. It installs the boot menu ({BOOT_IMAGE}), the {name}
-executable and four CLAP plug-ins, so a blank stick needs nothing else. Keep both files named as they are.
+executable and the bundled CLAP plug-ins, so a blank stick needs nothing else. Keep both files named as they are.
 Start the SP-16 without the stick, wait for the stock application to reach its home screen, then insert the
 stick and select {display}. The boot menu plays the VHS transition while the sampler starts and handles
 rear POWER shutdown. BOOTMENU.txt beside this file gives its version, source and license.
@@ -389,8 +399,10 @@ in Terminal instead. It adds and overwrites files and removes none:
 On any platform a manual copy can overwrite files of the same name. Use Setup to review and back up replacements.
 
 The app stores its projects, samples, and settings under {name}-data/. For optional boot-menu settings,
-put key=value lines in {name}.conf. Anvil, Cortex Filter, Reverie, and Slink are installed in
-Plugins/ by this package. Their documentation and licenses are in {PLUGIN_DOCS}/ at the root of the stick.
+put key=value lines in {name}.conf.
+
+The package installs {plugins} in Plugins/.
+Their documentation and licenses are in {PLUGIN_DOCS}/ at the root of the stick.
 PLUGINS.txt lists the bundled versions and license paths.
 For audio troubleshooting, see audio-check/core3-ab.md beside this file.
 Plug-in user presets are stored in Presets/Plugins/.
@@ -409,7 +421,8 @@ def build(app_path: pathlib.Path, directory: pathlib.Path, ident: dict) -> None:
     check_app_info(app_path, ident)
     name = ident["NAME"]
     docs = f"{name}-data/{name}-docs"
-    files = {name: (app, 0o755), f"{docs}/INSTALL.txt": (install_text(ident).encode(), 0o644)}
+    pins = read_pins(pathlib.Path(os.environ.get("PINS") or ROOT / "tools" / "bundled-plugins.tsv"))
+    files = {name: (app, 0o755), f"{docs}/INSTALL.txt": (install_text(ident, pins).encode(), 0o644)}
     for path, source in NOTICES.items():
         files[f"{docs}/{path}"] = ((ROOT / source).read_bytes(), 0o644)
 
@@ -420,7 +433,7 @@ def build(app_path: pathlib.Path, directory: pathlib.Path, ident: dict) -> None:
         files[f"{checks}/core3-ab/{profile.name}"] = (profile.read_bytes(), 0o644)
 
     files[f"{name}-data/{name}/MIDI/presets.tsv"] = ((ROOT / "resources/midi-guide/presets.tsv").read_bytes(), 0o644)
-    files[f"{docs}/PLUGINS.txt"] = (add_plugins(files).encode(), 0o644)
+    files[f"{docs}/PLUGINS.txt"] = (add_plugins(files, pins).encode(), 0o644)
     bootmenu = add_bootmenu(files, docs, ident)
 
     when = stamp()
