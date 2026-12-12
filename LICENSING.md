@@ -19,7 +19,7 @@ source revision for an older release.
 - Third-party components keep the licenses listed in [THIRD_PARTY.md](THIRD_PARTY.md).
 - The bundled CLAP plug-ins are separate programs. Anvil, Cortex Filter, Machine, Reverie and Slink use the
   [hdslave Plug-in License](LICENSE-hdslave-plugins.txt). Kerf's code is MIT licensed. Its
-  [license file](https://github.com/hdslave/kerf/blob/v0.6.5/release-docs/LICENSES.txt) also covers the Inter font.
+  [license file](https://github.com/hdslave/kerf/blob/v0.6.6/release-docs/LICENSES.txt) also covers the Inter font.
 
 Each sampler release includes the corresponding DriftOS source archive, with the build scripts, editable
 resources, and license notices. See [LICENSE](LICENSE) for source obligations when distributing

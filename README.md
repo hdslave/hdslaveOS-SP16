@@ -733,13 +733,13 @@ Stick packages built from this revision install the six SP-16 CLAP plug-ins belo
 |---|---|---|
 | Anvil | [0.11.5](https://github.com/hdslave/hdslave-Anvil-Synth/releases/tag/v0.11.5) | Percussion synth |
 | Cortex Filter | [0.3.10](https://github.com/hdslave/hdslave-Cortex-Filter/releases/tag/v0.3.10) | Stereo filter effect |
-| Kerf | [0.6.5](https://github.com/hdslave/kerf/releases/tag/v0.6.5) | Monophonic subtractive synth |
+| Kerf | [0.6.6](https://github.com/hdslave/kerf/releases/tag/v0.6.6) | Monophonic subtractive synth |
 | Machine | [0.2.1-sp16.4](https://github.com/hdslave/hdslave-Machine/releases/tag/sp16-v0.2.1-sp16.4) | 18-engine synthesizer and drum kit |
 | Reverie | [0.4.4-sp16.29](https://github.com/hdslave/hdslave-Reverie-Synth/releases/tag/sp16-v0.4.4-sp16.29) | Pad and chord synth |
 | Slink | [0.9.28](https://github.com/hdslave/hdslave-Slink-Synth/releases/tag/v0.9.28) | Acid bass synth and step sequencer |
 
 The stick ZIP puts each plug-in's documentation and licenses in its own folder under `PluginDocs/`.
-[Kerf](https://github.com/hdslave/kerf/blob/v0.6.5/release-docs/LICENSES.txt) uses the MIT license for its code.
+[Kerf](https://github.com/hdslave/kerf/blob/v0.6.6/release-docs/LICENSES.txt) uses the MIT license for its code.
 The other five use the [hdslave Plug-in License](LICENSE-hdslave-plugins.txt).
 The pickers discover plug-ins under `Plugins/`.
 `driftos-data/driftos-docs/PLUGINS.txt` lists the bundled versions and license paths.
