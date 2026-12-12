@@ -11,7 +11,7 @@
 //   loadDeinterleaved   the inverse (vld2q)
 //   signExtend24        bit 23 copied into the top byte (S24_LE's padding is never trusted)
 //   storeS32Transposed  four channels of four 32-bit samples → four frames, high 16-bit half first
-//   readS16, readS24LE  convert whole groups to normalized floats, returning the number of samples consumed
+//   readS16, readS24LE  convert to normalized floats and return the number of samples consumed
 #pragma once
 
 #include "base/simd/F32x4.h" // the backend selection (APP_SIMD_NEON / APP_SIMD_SSE2 / APP_SIMD_PLAIN)
@@ -156,23 +156,39 @@ APP_ALWAYS_INLINE void storeS32Transposed(const I32x4* cols, std::int16_t* dst, 
 #endif
 }
 
+#if APP_SIMD_NEON
+// For at least eight frames, place the last vector flush with the end of the window.
+// It can repeat a few exact conversions. No load or store goes outside the window.
+template <typename Convert>
+APP_ALWAYS_INLINE int readGroupsOfEight(int count, Convert convert) noexcept
+{
+    if (count < 8)
+        return 0;
+    for (int i = 0; i < count - 8; i += 8)
+        convert(i);
+    convert(count - 8);
+    return count;
+}
+#endif
+
 APP_ALWAYS_INLINE int readS16(const std::int16_t* src, int count, float* dst) noexcept
 {
-    int i = 0;
 #if APP_SIMD_NEON
     // Fixed-point conversion folds the exact scale of 2^-15 into the conversion.
-    for (; i <= count - 8; i += 8)
+    if (count >= 8)
+        return readGroupsOfEight(count, [&](int at) {
+            const auto v = vld1q_s16(src + at);
+            vst1q_f32(dst + at, vcvtq_n_f32_s32(vmovl_s16(vget_low_s16(v)), 15));
+            vst1q_f32(dst + at + 4, vcvtq_n_f32_s32(vmovl_s16(vget_high_s16(v)), 15));
+        });
+    if (count >= 4)
     {
-        const auto v = vld1q_s16(src + i);
-        vst1q_f32(dst + i, vcvtq_n_f32_s32(vmovl_s16(vget_low_s16(v)), 15));
-        vst1q_f32(dst + i + 4, vcvtq_n_f32_s32(vmovl_s16(vget_high_s16(v)), 15));
+        vst1q_f32(dst, vcvtq_n_f32_s32(vmovl_s16(vld1_s16(src)), 15));
+        return 4;
     }
-    if (i <= count - 4)
-    {
-        vst1q_f32(dst + i, vcvtq_n_f32_s32(vmovl_s16(vld1_s16(src + i)), 15));
-        i += 4;
-    }
+    return 0;
 #else
+    int i = 0;
     for (; i <= count - 4; i += 4)
     {
 #if APP_SIMD_SSE2
@@ -183,18 +199,16 @@ APP_ALWAYS_INLINE int readS16(const std::int16_t* src, int count, float* dst) no
 #endif
         (samples * F32x4::splat(0x1p-15f)).store(dst + i);
     }
-#endif
     return i;
+#endif
 }
 
 APP_ALWAYS_INLINE int readS24LE(const std::uint8_t* src, int count, float* dst) noexcept
 {
 #if APP_SIMD_NEON
     // Load exactly eight triples. Put each signed value in bits 31..8 as in the scalar reader.
-    int i = 0;
-    for (; i <= count - 8; i += 8, src += 24)
-    {
-        const auto bytes = vld3_u8(src);
+    return readGroupsOfEight(count, [&](int i) {
+        const auto bytes = vld3_u8(src + static_cast<std::size_t>(i) * 3);
         const auto hi = vaddw_u8(vshll_n_u8(bytes.val[2], 8), bytes.val[1]);
         const auto lo = vshll_n_u8(bytes.val[0], 8);
         const auto unpack = [](uint16x4_t h, uint16x4_t l) {
@@ -202,8 +216,7 @@ APP_ALWAYS_INLINE int readS24LE(const std::uint8_t* src, int count, float* dst) 
         };
         vst1q_f32(dst + i, unpack(vget_low_u16(hi), vget_low_u16(lo)));
         vst1q_f32(dst + i + 4, unpack(vget_high_u16(hi), vget_high_u16(lo)));
-    }
-    return i;
+    });
 #else
     (void) src;
     (void) count;

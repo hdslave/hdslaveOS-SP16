@@ -235,7 +235,7 @@ TEST_CASE("sample buffer: packed reads preserve every bit across unaligned group
                                                       static_cast<std::uint8_t>(v >> 16)}};
         }
         for (int start : {-3, 1, 2, 7, n - 9})
-            for (int count : {3, 4, 7, 8, 9, 12, 15, 16, 17, 63, 64, 65, 127, 128})
+            for (int count : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 63, 64, 65, 127, 128})
             {
                 CAPTURE(format, start, count);
                 std::vector<float> out(static_cast<std::size_t>(count + 2), 9.0f);
@@ -298,6 +298,23 @@ TEST_CASE("sample buffer: readFrames gives any window, silent outside the sample
             return s;
         });
         CHECK(sum == 0.0f);
+    }
+}
+
+TEST_CASE("sample buffer: windows far outside the sample write only silence", "[dsp][sample]")
+{
+    Ptr b(dsp::allocateSampleBuffer(1, 1, 44100.0));
+    REQUIRE(b);
+    dsp::writableChannel(b.get(), 0)[0] = 1.0f;
+    for (const auto start : {std::numeric_limits<std::int64_t>::min(), std::numeric_limits<std::int64_t>::max()})
+    {
+        CAPTURE(start);
+        float out[] = {1.0f, 2.0f, 3.0f, 4.0f};
+        dsp::readFrames(*b, 0, start, 2, out + 1);
+        CHECK(out[0] == 1.0f);
+        CHECK(bitsOf(out[1]) == 0);
+        CHECK(bitsOf(out[2]) == 0);
+        CHECK(out[3] == 4.0f);
     }
 }
 

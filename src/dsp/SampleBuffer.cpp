@@ -4,7 +4,6 @@
 #include "base/NearMath.h"
 #include "base/simd/Pcm.h"
 
-#include <algorithm>
 #include <bit>
 #include <cassert>
 #include <cmath>
@@ -56,35 +55,43 @@ void readFrames(const SampleBuffer& b, int c, std::int64_t start, int count, flo
 {
     if (count <= 0)
         return;
-    // [lo, hi) of out[] lies inside the sample; the rest is silence.
-    const std::int64_t n = count;
-    const std::int64_t lo = std::clamp<std::int64_t>(-start, 0, n);
-    const std::int64_t hi = std::clamp<std::int64_t>(b.frames - start, lo, n);
-    if (lo > 0)
-        std::memset(out, 0, static_cast<std::size_t>(lo) * sizeof(float));
-    if (hi < n)
-        std::memset(out + hi, 0, static_cast<std::size_t>(n - hi) * sizeof(float));
-    if (hi <= lo)
-        return;
-    // The pointers start at frame start + lo, inside the sample (start alone may lie before it).
-    const int length = static_cast<int>(hi - lo); // bounded by count
-    float* const dst = out + lo;
+    // Most windows are entirely inside the sample. Trim only the ends that need silence.
+    if (start < 0) [[unlikely]]
+    {
+        // Compare before negating so even the most negative start can be silenced.
+        const int leading = start <= -count ? count : static_cast<int>(-start);
+        std::memset(out, 0, static_cast<std::size_t>(leading) * sizeof(float));
+        if (leading == count)
+            return;
+        out += leading;
+        count -= leading;
+        start = 0;
+    }
+    const std::int64_t remaining = b.frames - start;
+    if (remaining < count) [[unlikely]]
+    {
+        const int valid = remaining > 0 ? static_cast<int>(remaining) : 0;
+        std::memset(out + valid, 0, static_cast<std::size_t>(count - valid) * sizeof(float));
+        if (valid == 0)
+            return;
+        count = valid;
+    }
     if (b.format == SampleFormat::Int16)
     {
-        const std::int16_t* s = static_cast<const std::int16_t*>(b.data[c & 1]) + (start + lo);
-        for (int i = base::simd::readS16(s, length, dst); i < length; ++i)
-            dst[i] = toFloat(s[i]);
+        const std::int16_t* s = static_cast<const std::int16_t*>(b.data[c & 1]) + start;
+        for (int i = base::simd::readS16(s, count, out); i < count; ++i)
+            out[i] = toFloat(s[i]);
     }
     else if (b.format == SampleFormat::Int24)
     {
-        const Int24* s = static_cast<const Int24*>(b.data[c & 1]) + (start + lo);
-        const int done = base::simd::readS24LE(reinterpret_cast<const std::uint8_t*>(s), length, dst);
-        for (int i = done; i < length; ++i)
-            dst[i] = toFloat(s[i]);
+        const Int24* s = static_cast<const Int24*>(b.data[c & 1]) + start;
+        const int done = base::simd::readS24LE(reinterpret_cast<const std::uint8_t*>(s), count, out);
+        for (int i = done; i < count; ++i)
+            out[i] = toFloat(s[i]);
     }
     else
-        std::memcpy(dst, static_cast<const float*>(b.data[c & 1]) + (start + lo),
-                    static_cast<std::size_t>(length) * sizeof(float));
+        std::memcpy(out, static_cast<const float*>(b.data[c & 1]) + start,
+                    static_cast<std::size_t>(count) * sizeof(float));
 }
 
 bool packInt16(const float* in, std::int16_t* out, std::int64_t count) noexcept
