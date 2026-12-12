@@ -15,6 +15,8 @@
 
 #include <catch_amalgamated.hpp>
 
+#include <algorithm>
+
 using namespace ::fx;
 using namespace modtest;
 
@@ -73,6 +75,93 @@ void compareKernels(const Set* sets, int nSets)
             }
 }
 } // namespace
+
+TEST_CASE("mod: a full depth edit cannot reverse the moving tap at a slow rate", "[fx_mod][chorus][flanger]")
+{
+    for (double fs : {44100.0, 48000.0, 96000.0})
+    {
+        ModOscillator osc;
+        REQUIRE(osc.init(ModOscillator::kSine, 0.1f, fs));
+        REQUIRE(osc.resetPhase(0.0f)); // start at maximum excursion as on CHORUS activation
+        ModOscillator::DelayGlide glide;
+        osc.setAmplitude(0.0f);
+        osc.setOffset(0.2f);
+        float l[N], r[N];
+        for (int b = 0; b < 64; ++b)
+            osc.processDelay(l, r, N, glide);
+        float last = l[N - 1], peak = 0.0f;
+        const float amp = static_cast<float>(0.005 * fs);
+        osc.setAmplitude(amp);
+        osc.setOffset(amp + 0.2f);
+        for (int b = 0; b < 128; ++b)
+        {
+            osc.processDelay(l, r, N, glide);
+            for (float sample : l)
+            {
+                peak = std::max(peak, std::fabs(sample - last));
+                last = sample;
+            }
+        }
+        CHECK(peak < 0.33f); // less than one third of a sample per frame
+        CHECK(last > 1.95f * amp);
+    }
+}
+
+namespace
+{
+template <class E>
+void overlappingEdits(std::uint32_t step)
+{
+    const auto input = noise(240 * N, 74, 0.25f);
+    for (double fs : {44100.0, 48000.0, 96000.0})
+    {
+        INFO("fs " << fs);
+        auto render = [&](int knob, bool phase, std::uint32_t mask)
+        {
+            E e;
+            e.prepare(fs, N);
+            e.setQuirkProfile(mask);
+            e.setParam(0, 0.0f);
+            e.setParam(1, 0.2f);
+            e.setParam(2, 0.0f);
+            e.setParam(3, 1.0f);
+            e.reset();
+            return runDirect(e, input, input, fs, 120.0, [&](int b, ProcessContext&) {
+                if (b == 64 && knob != 0)
+                    e.setParam(knob, knob == 3 ? 0.0f : 1.0f);
+                if (b == 70 && phase)
+                    e.setParam(2, 1.0f);
+            });
+        };
+        const auto held = render(0, false, 0);
+        for (int k : {1, 2, 3})
+        {
+            const auto smooth = render(k, false, 0), instant = render(k, false, step);
+            constexpr int first = 2 * N * 64, end = 2 * N * 220;
+            CHECK(smooth[first] == held[first]);
+            CHECK(smooth[first + N] == held[first + N]);
+            CHECK_FALSE(sameBits(smooth.data() + first, instant.data() + first, 2 * N));
+            CHECK_FALSE(sameBits(smooth.data() + end, held.data() + end, 2 * N));
+            CHECK(sameBits(smooth.data() + end, instant.data() + end, 2 * N));
+        }
+        // A right-phase change during the width glide must leave the left trajectory alone.
+        const auto width = render(1, false, 0), both = render(1, true, 0);
+        CHECK_FALSE(sameBits(width, both));
+        for (int b = 70; b < 240; ++b)
+            REQUIRE(sameBits(width.data() + b * 2 * N, both.data() + b * 2 * N, N));
+    }
+}
+} // namespace
+
+TEST_CASE("chorus: live delay edits keep the left tap independent of stereo phase", "[fx_mod][chorus]")
+{
+    overlappingEdits<Chorus>(kChorusQuirkStepDelay);
+}
+
+TEST_CASE("flanger: live delay edits keep the left tap independent of stereo phase", "[fx_mod][flanger]")
+{
+    overlappingEdits<Flanger>(kFlangerQuirkStepDelay);
+}
 
 TEST_CASE("simd_vs_scalar_chorus: Vector taps and interpolation equal the scalar reference bit for bit",
           "[fx_mod][chorus][simd]")

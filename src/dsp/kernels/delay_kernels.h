@@ -25,7 +25,7 @@
 // denormals; so does the app on its audio thread (FTZ, FX-055).
 #pragma once
 
-#include "base/simd/F32x2.h"
+#include "base/simd/StereoPair.h"
 #include "dsp/Interp.h"
 #include "dsp/Numerics.h"
 #include "dsp/Ramps.h"
@@ -63,6 +63,14 @@ inline int rintIdx(int lo, int hi, float v) noexcept
 {
     APP_FX_NOFUSE
     const float x = static_cast<float>(lo) + v * static_cast<float>(hi - 1 - lo);
+    // Normal delay controls are nonnegative and at most 4000. In this
+    // binade float spacing is one, so the addition rounds to an integer
+    // using the current rounding mode, including nearest-even ties.
+    if (x >= 0.0f && x <= 4000.0f)
+    {
+        constexpr float unit = 0x1p23f;
+        return static_cast<int>((x + unit) - unit);
+    }
     return static_cast<int>(std::nearbyint(static_cast<double>(x)));
 }
 // vcvt.s32.f32: toward zero, saturating, NaN → 0
@@ -174,6 +182,19 @@ template <bool Vec> inline void mulv(float* x, const float* g, int n) noexcept
 {
     vec::mulv(x, g, n);
 }
+// Fixed-size transfers between separate audio and history buffers.
+APP_NOINLINE inline void copyBlock(float* APP_RESTRICT dst, const float* APP_RESTRICT src) noexcept
+{
+#if APP_SIMD_NEON
+    // Load and store a full 32-byte pair. The same interleave on both
+    // sides preserves the planar sample order.
+    for (int i = 0; i < kMaxN; i += 8)
+        vst2q_f32(dst + i, vld2q_f32(src + i));
+#else
+    std::memcpy(dst, src, kMaxN * sizeof(float));
+#endif
+}
+
 inline void zero(float* x, int n) noexcept
 {
     if (n > 0)
@@ -241,14 +262,23 @@ public:
         return p;
     }
     // n samples from physical index pos (wrapping); a sample not written since the last clear() reads as 0.
-    void read(float* out, int pos, int n) const noexcept
+    const float* view(float* scratch, int pos, int n) const noexcept
+    {
+        if (pos + n <= hi_)
+            return buf_.get() + pos;
+        read(scratch, pos, n);
+        return scratch;
+    }
+    APP_NOINLINE void read(float* out, int pos, int n) const noexcept
     {
         while (n > 0)
         {
             const int m = n < len_ - pos ? n : len_ - pos;
             int valid = hi_ - pos;
             valid = valid < 0 ? 0 : (valid > m ? m : valid);
-            if (valid > 0)
+            if (valid == kMaxN)
+                copyBlock(out, buf_.get() + pos);
+            else if (valid > 0)
                 std::memcpy(out, buf_.get() + pos, sizeof(float) * static_cast<std::size_t>(valid));
             zero(out + valid, m - valid);
             out += m;
@@ -262,7 +292,10 @@ public:
         while (n > 0)
         {
             const int m = n < len_ - w_ ? n : len_ - w_;
-            std::memcpy(buf_.get() + w_, in, sizeof(float) * static_cast<std::size_t>(m));
+            if (m == kMaxN)
+                copyBlock(buf_.get() + w_, in);
+            else
+                std::memcpy(buf_.get() + w_, in, sizeof(float) * static_cast<std::size_t>(m));
             if (w_ + m > hi_)
                 hi_ = w_ + m;
             in += m;
@@ -271,6 +304,49 @@ public:
             if (w_ == len_)
                 w_ = 0;
         }
+    }
+    // Read the wet signal once. Send it to the output while combining
+    // input and feedback directly in the history buffer.
+    template <bool Vec> void finish(float* input, const float* wet, int n, float gain, const float* ramp) noexcept
+    {
+        APP_FX_NOFUSE
+        using base::simd::F32x4;
+        if (Vec && n == kMaxN && w_ + kMaxN <= len_ && ! ramp && gain != 0.0f)
+        {
+            float* dst = buf_.get() + w_;
+            for (int i = 0; i < kMaxN; i += 4)
+            {
+                const auto y = F32x4::load(wet + i);
+                (y * gain + F32x4::load(input + i)).store(dst + i);
+                y.store(input + i);
+            }
+            w_ += kMaxN;
+            if (w_ > hi_)
+                hi_ = w_;
+            if (w_ == len_)
+                w_ = 0;
+            return;
+        }
+        // A zero feedback gain suppresses even a non-finite wet sample.
+        int i = 0;
+        if (! ramp && gain == 0.0f)
+        {
+            for (; i < n; ++i)
+                input[i] = 0.0f + input[i];
+        }
+        const int body = Vec ? n - n % 4 : 0;
+        for (; i < body; i += 4)
+        {
+            const auto g = ramp ? F32x4::load(ramp + i) : F32x4::splat(gain);
+            (F32x4::load(wet + i) * g + F32x4::load(input + i)).store(input + i);
+        }
+        for (; i < n; ++i)
+            input[i] = wet[i] * (ramp ? ramp[i] : gain) + input[i];
+        write(input, n);
+        if (n == kMaxN)
+            copyBlock(input, wet);
+        else
+            copy<false>(input, wet, n);
     }
     float* data() noexcept { return buf_.get(); }
     // Per-sample access of the Reverb's rings (physical index, write index advanced by the caller).
@@ -345,8 +421,10 @@ public:
 
     bool settled(int delay) const noexcept { return remaining_ == 0 && head_ == delay; }
 
-    void read(const Ring (&rings)[Ch], float* const* out, int n, int target, bool tape) noexcept
+    template <bool Vec>
+    void read(const Ring (&rings)[Ch], float* const* out, int n, int target, bool tape, bool ease) noexcept
     {
+        APP_FX_NOFUSE
         int i = 0;
         while (i < n)
         {
@@ -381,18 +459,38 @@ public:
             for (int ch = 0; ch < Ch; ++ch)
             {
                 const Ring& ring = rings[ch];
-                float old[kMaxN];
+                float scratch[kMaxN];
+                const float* old = scratch;
                 const int from = static_cast<int>(head_);
                 if (head_ == from)
-                    ring.read(old, ring.wrap(ring.w() + i - from), count);
+                    old = ring.view(scratch, ring.wrap(ring.w() + i - from), count);
                 else // returning from a tape sweep
                     for (int j = 0; j < count; ++j)
-                        old[j] = sample(ring, i + j, head_);
+                        scratch[j] = sample(ring, i + j, head_);
                 float* wet = out[ch] + i;
-                ring.read(wet, ring.wrap(ring.w() + i - fadeTo_), count);
-                for (int j = 0; j < count; ++j)
-                    wet[j] =
-                        interp::linear(old[j], wet[j], static_cast<float>(fadeSamples_ - remaining_ + j) * invFade_);
+                const float* next = ring.view(wet, ring.wrap(ring.w() + i - fadeTo_), count);
+                // Sixteen eases both ends without moving either tap. The linear
+                // phase survives split blocks and a queued second time change.
+                const int first = fadeSamples_ - remaining_;
+                int j = 0;
+                if constexpr (Vec)
+                {
+                    using base::simd::F32x4;
+                    auto phase = F32x4::splat(static_cast<float>(first)) + F32x4::set(0.0f, 1.0f, 2.0f, 3.0f);
+                    for (; j + 4 <= count; j += 4)
+                    {
+                        const auto t = phase * invFade_;
+                        const auto f = ease ? t * t * (F32x4::splat(3.0f) - t * 2.0f) : t;
+                        const auto x = F32x4::load(old + j), y = F32x4::load(next + j);
+                        (x + f * (y - x)).store(wet + j);
+                        phase = phase + F32x4::splat(4.0f);
+                    }
+                }
+                for (; j < count; ++j)
+                {
+                    const float t = static_cast<float>(first + j) * invFade_;
+                    wet[j] = interp::linear(old[j], next[j], ease ? t * t * (3.0f - 2.0f * t) : t);
+                }
             }
             i += count;
             remaining_ -= count;
@@ -485,11 +583,11 @@ public:
     }
     // The constructor state: 50 ms (insert: trunc(f32(f32(50 · 0.001) · fs)); mono: trunc(f32(fs · 0.05))), the gate
     // closed, the rings logically zero.
-    void init() noexcept
+    void init(bool monoTime = Ch == 1) noexcept
     {
         APP_FX_NOFUSE
         ms_ = 50.0f;
-        D_ = Ch == 2 ? samples(ms_) : static_cast<int>(fsF_ * f32(0.05));
+        D_ = monoTime ? static_cast<int>(fsF_ * f32(0.05)) : samples(ms_);
         pend_ = false;
         pms_ = ms_;
         pD_ = D_;
@@ -536,7 +634,7 @@ public:
             ms_ = pms_;
             D_ = pD_;
             pend_ = false;
-            tap_.read(ring_, out, n, D_, tape);
+            tap_.template read<Vec>(ring_, out, n, D_, tape, ! referenceTime_);
             if (referenceTime_)
             {
                 // Returning to the Reference reader after playing Tape uses the same ring position.
@@ -595,6 +693,18 @@ public:
     {
         for (int ch = 0; ch < Ch; ++ch)
             ring_[ch].write(in[ch], n);
+    }
+    template <bool Vec>
+    void finish(SmoothFloat& gain, float* l, float* r, const float* wetL, const float* wetR, int n) noexcept
+    {
+        static_assert(Ch == 2);
+        alignas(16) float ramp[kMaxN];
+        const bool moving = gain.ramping();
+        const float g = gain.steady();
+        if (moving)
+            gain.block(ramp, n);
+        ring_[0].template finish<Vec>(l, wetL, n, g, moving ? ramp : nullptr);
+        ring_[1].template finish<Vec>(r, wetR, n, g, moving ? ramp : nullptr);
     }
     // 0xec94c. Reference (staleRing): commit a pending delay, rewind the indices, keep the samples. Sixteen: the rings
     // read as zero afterwards (FX-681/781). warmUp: the gate closes at once (the warm-up gate re-arms); Sixteen
@@ -744,15 +854,22 @@ public:
         {
             using base::simd::F32x2;
             F32x2 v1 = F32x2::load(v1_), y1 = F32x2::load(y1_);
-            for (int j = 0; j < n; ++j)
-            {
-                const F32x2 v = F32x2::set(l[j], r[j]);
-                const F32x2 o = (v * b0 + v1 * b1) - y1 * a1;
-                l[j] = o.lo();
-                r[j] = o.hi();
-                v1 = v;
-                y1 = o;
-            }
+            // The low-pass numerator has equal coefficients, the high-pass
+            // opposite ones. Rebuild the first product after each cutoff step.
+            F32x2 prev = v1 * b0;
+            auto filter = [&]<bool low>() noexcept {
+                base::simd::processStereoPairs(l, r, n, [&](F32x2 v) noexcept {
+                    const F32x2 cur = v * b0;
+                    y1 = (low ? cur + prev : cur - prev) - y1 * a1;
+                    v1 = v;
+                    prev = cur;
+                    return y1;
+                });
+            };
+            if (kind_ == Kind::LowPass)
+                filter.template operator()<true>();
+            else
+                filter.template operator()<false>();
             v1.store(v1_);
             y1.store(y1_);
             return;

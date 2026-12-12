@@ -58,6 +58,7 @@ public:
     void close() noexcept { ramp_.setTarget(0.0f); }
     void setNow(bool on) noexcept { ramp_.snap(on ? 1.0f : 0.0f); }
     void apply(float* l, float* r, int n) noexcept;
+    bool settledOpen() const noexcept { return ! ramp_.ramping() && ramp_.current() == 1.0f; }
     // Closed and settled: apply() would zero the block (the post-stage skips the gates and the filter then).
     bool settledClosed() const noexcept { return ! ramp_.ramping() && nearlyEqual(ramp_.current(), 0.0f); }
 

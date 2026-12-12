@@ -10,8 +10,8 @@
 #include "fx/effects/Phaser.h"
 
 #include <catch_amalgamated.hpp>
-#include <catch_amalgamated.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <string>
@@ -115,6 +115,46 @@ TEST_CASE("phaser: the 192-sample ramps of the coefficient and the feedback (FX-
     CHECK(p.coefficient(0) != p.coefficientTarget(0));
     run(p, 1);
     CHECK(p.coefficient(0) == p.coefficientTarget(0));
+}
+
+TEST_CASE("phaser: opening a low corner under sustained bass does not amplify stored filter state",
+          "[fx_mod][phaser]")
+{
+    for (double fs : {44100.0, 48000.0, 96000.0})
+        for (int knob : {1, 2, 3})
+            for (float feedback : {0.0f, 0.7f, 0.99f})
+            {
+                INFO("rate " << fs << " knob " << knob << " feedback " << feedback);
+                float k[6] = {0.0f, 1.0f, 1.0f, 1.0f, feedback, 1.0f};
+                if (knob == 3)
+                    k[1] = k[3] = 0.0f;
+                std::vector<float> in(224 * N);
+                for (int i = 0; i < 224 * N; ++i)
+                    in[i] = 0.2f * static_cast<float>(std::sin(6.283185307179586 * 61.0 * i / fs));
+                auto render = [&](std::uint32_t mask, bool scalar)
+                {
+                    Phaser p;
+                    setup(p, fs, mask, k);
+                    p.useScalarKernels(scalar);
+                    return runDirect(p, in, in, fs, 120.0, [&](int b, ProcessContext&) {
+                        if (b == 128)
+                            p.setParam(knob, 1.0f - k[knob]);
+                        if (b == 176)
+                            p.setParam(knob, k[knob]);
+                    });
+                };
+                const auto y = render(0, false);
+                CHECK(sameBits(y, render(0, true)));
+                const auto ref = render(kPhaserQuirkFixedForm, false);
+                CHECK(sameBits(y.data(), ref.data(), 128 * N * 2));
+                float peak = 0.0f;
+                for (std::size_t i = 128 * N * 2; i < y.size(); ++i)
+                    peak = std::max(peak, std::abs(y[i]));
+                CHECK(peak < 1.0f);
+                if (knob == 2) // the other lane must keep the same LFO, state and feedback
+                    for (int b = 128; b < 224; ++b)
+                        REQUIRE(sameBits(y.data() + 2 * b * N, ref.data() + 2 * b * N, N));
+            }
 }
 
 TEST_CASE("phaser: retrigger restarts the LFO at its peak (FX-360); reset re-seeds (FX-361)", "[fx_mod][phaser]")

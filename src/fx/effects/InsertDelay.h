@@ -17,7 +17,7 @@
 // "fx.delay.type1", the model's type1): DIGITAL 0, TAPE 1.
 //
 // TIME changes and MODE (hdslaveOS; dsp::delay::MovingTap and TapeColour): DIGITAL crossfades the old tap into the new
-// one over 16 ms (a change during the fade waits for it), so the echo stays audible while TIME turns. TAPE glides one
+// one with a 16 ms cubic fade in Sixteen (later changes queue), so the echo stays audible while TIME turns. TAPE glides one
 // fractional read head to the new time (45 ms time constant, linear within each block; the delay changes by −1.5 …
 // +0.75 samples per sample, so the tape plays at 0.25 to 2.5 times speed, never backwards): the echo bends in pitch.
 // TAPE also colours the wet signal inside the loop after the hi-cut (5.2 kHz one-pole low-pass, then 0.985 · (x − x³/3)
@@ -103,13 +103,13 @@ private:
     dsp::delay::Param bpm_;
     int syncV_ = 0;
     float bpmV_ = 120.0f, timeV_ = 0.5f;
-    bool dirty_ = false;
+    bool pendingParams_ = true, pendingTone_ = true;
     dsp::delay::Module<2> mod_;
     dsp::SmoothFloat fb_;
     dsp::delay::SteppedIir1 hiCut_;
     std::uint32_t quirks_ = 0;
     bool warmUp_ = false; // kDelayQuirkWarmUp as of the last reset
     std::size_t bytes_ = 0;
-    alignas(16) float yL_[base::kBlockFrames]{}, yR_[base::kBlockFrames]{}, wL_[base::kBlockFrames]{}, wR_[base::kBlockFrames]{};
+    alignas(16) float yL_[base::kBlockFrames]{}, yR_[base::kBlockFrames]{};
 };
 } // namespace fx

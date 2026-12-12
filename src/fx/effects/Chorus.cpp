@@ -32,40 +32,18 @@ const float kRamp = std::bit_cast<float>(0x3b5844d0u);    // 0.0033
 // Sync fractions (a, b): one LFO cycle = a/b beats (16, 8, 4, 2, 1, 3/4, 1/2, 1/4, 1/8, 1/16), chorus.py SYNC_FRACTIONS.
 constexpr int kFrac[10][2] = {{16, 1}, {8, 1}, {4, 1}, {2, 1}, {1, 1}, {3, 4}, {1, 2}, {1, 4}, {1, 8}, {1, 16}};
 
-// One interpolated read of FX-122, the model's branches (Kernel.process).
-inline float tap(const float* rb, float fw, float d, int ln, float lnf) noexcept
+// Keep the fractional part in the original coordinates. A tiny negative
+// position rounded up to ln has fraction zero and maps back to position 0.
+inline float tap(const float* rb, int w, int physical, float d, int ln, int mask) noexcept
 {
     APP_FX_NOFUSE
-    float pos = fw - d, fr, om;
-    int i0, i1;
-    if (pos < 0.0f)
-    {
-        pos = pos + lnf;
-        i0 = static_cast<int>(pos);
-        if (i0 < ln)
-        {
-            fr = pos - static_cast<float>(i0);
-            om = 1.0f - fr;
-            i1 = i0 + 1;
-        }
-        else
-        {
-            fr = 0.0f;
-            om = 1.0f;
-            i0 = 0;
-            i1 = 1;
-        }
-    }
-    else
-    {
-        i0 = static_cast<int>(pos);
-        fr = pos - static_cast<float>(i0);
-        om = 1.0f - fr;
-        i1 = i0 + 1;
-    }
-    if (i1 >= ln)
-        i1 = 0;
-    return fr * rb[i1] + om * rb[i0];
+    const float raw = static_cast<float>(w) - d;
+    const int offset = raw < 0.0f ? ln : 0;
+    const float pos = raw + static_cast<float>(offset);
+    const int index = static_cast<int>(pos);
+    const float fr = pos - static_cast<float>(index);
+    const int i = (index - offset + physical - w) & mask;
+    return fr * rb[i + 1] + (1.0f - fr) * rb[i];
 }
 } // namespace
 
@@ -77,8 +55,9 @@ int Chorus::kernelRateFor(std::uint32_t quirks) const noexcept
 void Chorus::prepare(double sampleRate, int)
 {
     fs_ = sampleRate;
-    cap_ = std::max(static_cast<int>(sampleRate) / 10, 44100 / 10) + N;
-    ring_.assign(static_cast<std::size_t>(2 * cap_), 0.0f); // rt-ok: prepare, message thread
+    const int rate = std::max(static_cast<int>(sampleRate), 44100);
+    size_ = static_cast<int>(std::bit_ceil(static_cast<unsigned>(rate / 100 + N)));
+    ring_.assign(static_cast<std::size_t>(2 * (size_ + 1)), 0.0f); // rt-ok: prepare, message thread
     storedMask_ = 0;
     build();
 }
@@ -100,12 +79,13 @@ void Chorus::build() noexcept // c_chorus ctor 0xff008 + the Chorus fields (Inse
     osc_.init(ModOscillator::kSine, 1.0f, fixed ? 44100.0 : static_cast<double>(kfs_)); // the literal 44100
     const float fsf = static_cast<float>(kfs_);
     const float k = fsf * kRamp;
-    w_ = 0;
+    w_ = write_ = 0;
     const float q = static_cast<float>(N) / k;
     coef_ = 1.0f / k;
     tol_ = q * (q * (q * (q * q)));
     retrig_ = false;
     resetFlag_ = true;
+    glide_ = {};
     g_ = target_ = step_ = 0.0f;
     full_ = false;
     rate_ = kTenth;
@@ -241,6 +221,7 @@ void Chorus::reset() noexcept // slot 27 0x115a14 → kernel slot 2: zero the ri
 {
     // The profile is honoured here (FX-053): a kernel never run is rebuilt as constructed under it; a running one
     // only when its kernel rate changes (FX-182 at fs != 44.1 kHz).
+    glide_ = {};
     if (fresh_ || kernelRateFor(quirks_) != kfs_)
         build();
     osc_.setQuirkProfile((quirks_ & kChorusQuirkFixed44k) != 0 ? kOscQuirkPeriod44k : 0u);
@@ -251,70 +232,90 @@ void Chorus::reset() noexcept // slot 27 0x115a14 → kernel slot 2: zero the ri
 
 void Chorus::delayScalar(float* l, float* r) noexcept
 {
-    APP_FX_NOFUSE
-    const int ln = ln_;
-    const float lnf = static_cast<float>(ln);
     float* rb0 = ring_.data();
-    float* rb1 = rb0 + cap_;
+    float* rb1 = rb0 + size_ + 1;
     int w = w_;
     for (int i = 0; i < N; ++i)
     {
-        const float fw = static_cast<float>(w);
-        rb0[w] = l[i];
-        rb1[w] = r[i];
-        l[i] = tap(rb0, fw, dL_[i], ln, lnf);
-        r[i] = tap(rb1, fw, dR_[i], ln, lnf);
-        if (++w >= ln)
+        const int j = write_ + i;
+        rb0[j] = l[i];
+        rb1[j] = r[i];
+        if (j == 0)
+        {
+            rb0[size_] = l[i];
+            rb1[size_] = r[i];
+        }
+        l[i] = tap(rb0, w, j, dL_[i], ln_, size_ - 1);
+        r[i] = tap(rb1, w, j, dR_[i], ln_, size_ - 1);
+        if (++w >= ln_)
         {
             w = 0;
             full_ = true;
         }
     }
     w_ = w;
+    write_ = (write_ + N) & (size_ - 1);
 }
 
-void Chorus::delayVector(float* l, float* r) noexcept // the four-lane form of delayScalar (bit-equal)
+void Chorus::delayVector(float* l, float* r) noexcept
 {
+#if APP_SIMD_NEON || APP_SIMD_SSE2
     using base::simd::F32x4;
     using base::simd::I32x4;
-    const int ln = ln_;
+    static_assert(std::has_single_bit(static_cast<unsigned>(N)) && N % 4 == 0);
+    const auto lnf = F32x4::splat(static_cast<float>(ln_)), zero = F32x4::zero(), one = F32x4::splat(1.0f);
+    const auto lnv = I32x4::splat(ln_), zi = I32x4::splat(0), mask = I32x4::splat(size_ - 1);
     float* rb0 = ring_.data();
-    float* rb1 = rb0 + cap_;
-    const F32x4 lnf = F32x4::splat(static_cast<float>(ln)), zero = F32x4::zero(), one = F32x4::splat(1.0f);
-    const I32x4 lnv = I32x4::splat(ln), zi = I32x4::splat(0), onei = I32x4::splat(1);
-    int wi[4];
-    int w = w_;
+    float* rb1 = rb0 + size_ + 1;
+    if (write_ == 0)
+    {
+        rb0[size_] = l[0];
+        rb1[size_] = r[0];
+    }
+    auto w = I32x4::splat(w_) + I32x4::set(0, 1, 2, 3);
+    auto shift = I32x4::splat(write_ - w_);
     for (int i = 0; i < N; i += 4)
     {
-        for (int j = 0; j < 4; ++j) // the ring writes, scalar
-        {
-            wi[j] = w;
-            rb0[w] = l[i + j];
-            rb1[w] = r[i + j];
-            if (++w >= ln)
-            {
-                w = 0;
-                full_ = true;
-            }
-        }
-        const F32x4 fw = toFloat(I32x4::load(wi));
+        F32x4::load(l + i).store(rb0 + write_ + i);
+        F32x4::load(r + i).store(rb1 + write_ + i);
+        // Only the logical clock can wrap within a block.
+        const auto wrap = select(greaterEqual(w, lnv), lnv, zi);
+        w = w - wrap;
+        shift = shift + wrap;
+        const auto fw = toFloat(w);
         for (int ch = 0; ch < 2; ++ch)
         {
             const float* rb = ch == 0 ? rb0 : rb1;
-            float* out = (ch == 0 ? l : r) + i;
-            F32x4 pos = fw - F32x4::load((ch == 0 ? dL_ : dR_) + i);
-            pos = select(lessThan(pos, zero), pos + lnf, pos);
-            I32x4 i0 = truncToInt(pos); // truncation, as the reference's vcvt
-            const auto big = greaterEqual(i0, lnv);
-            const F32x4 fr = select(big, zero, pos - toFloat(i0));
-            i0 = select(big, zi, i0);
-            const F32x4 om = one - fr;
-            I32x4 i1 = i0 + onei;
-            i1 = select(greaterEqual(i1, lnv), zi, i1);
-            ((fr * gather(rb, i1)) + (om * gather(rb, i0))).store(out);
+            const auto raw = fw - F32x4::load((ch == 0 ? dL_ : dR_) + i);
+            const auto negative = greaterThan(bitsOf(zero - raw), zi);
+            const auto pos = select(negative, raw + lnf, raw);
+            const auto index = truncToInt(pos);
+            const auto f = pos - toFloat(index);
+            const auto physical = (index + shift) - select(negative, lnv, zi);
+#if APP_SIMD_NEON
+            const I32x4 j{vandq_s32(physical.v, mask.v)};
+            const auto ab = vcombine_f32(vld1_f32(rb + j.lane(0)), vld1_f32(rb + j.lane(1)));
+            const auto cd = vcombine_f32(vld1_f32(rb + j.lane(2)), vld1_f32(rb + j.lane(3)));
+            const auto taps = vuzpq_f32(ab, cd);
+            const F32x4 a{taps.val[0]}, b{taps.val[1]};
+#else
+            const I32x4 j{_mm_and_si128(physical.v, mask.v)};
+            const F32x4 a = gather(rb, j), b = gather(rb, j + I32x4::splat(1));
+#endif
+            (f * b + (one - f) * a).store((ch == 0 ? l : r) + i);
         }
+        w = w + I32x4::splat(4);
     }
-    w_ = w;
+    w_ += N;
+    if (w_ >= ln_)
+    {
+        w_ -= ln_;
+        full_ = true;
+    }
+    write_ = (write_ + N) & (size_ - 1);
+#else
+    delayScalar(l, r);
+#endif
 }
 
 void Chorus::gainStage(float* l, float* r) noexcept // the output gain of slot 19 (FX-123, FX-180)
@@ -347,6 +348,8 @@ void Chorus::advance(std::int64_t frames) noexcept
         retrig_ = false;
     }
     osc_.advance(frames);
+    if (frames > 0)
+        glide_ = {};
 }
 
 void Chorus::process(float* left, float* right, const ProcessContext& ctx) noexcept // slot 25 0x115d70
@@ -387,7 +390,7 @@ void Chorus::process(float* left, float* right, const ProcessContext& ctx) noexc
     // kernel slot 19 0xfe710
     if (resetFlag_)
     {
-        w_ = 0;
+        w_ = write_ = 0;
         zeroRings();
         full_ = false;
         osc_.resetPhase(0.0f);
@@ -398,7 +401,10 @@ void Chorus::process(float* left, float* right, const ProcessContext& ctx) noexc
         osc_.resetPhase(0.0f);
         retrig_ = false;
     }
-    osc_.process(dL_, dR_, N);
+    if ((quirks_ & kChorusQuirkStepDelay) != 0)
+        osc_.process(dL_, dR_, N);
+    else
+        osc_.processDelay(dL_, dR_, N, glide_);
     if (scalar_)
         delayScalar(left, right);
     else

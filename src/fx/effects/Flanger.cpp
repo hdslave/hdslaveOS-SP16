@@ -4,7 +4,6 @@
 #include "base/Limits.h"
 #include "fx/effects/Flanger.h"
 
-#include "base/simd/F32x2.h"
 #include "base/simd/F32x4.h"
 
 #include "fx/EffectRegistryOrder.h"
@@ -61,8 +60,6 @@ void Flanger::zeroBuffers() noexcept // kernel slot 2 0xff990 → 0xff798: rings
     std::fill(ring_.begin(), ring_.end(), 0.0f);
     std::fill(std::begin(dL_), std::end(dL_), 0.0f);
     std::fill(std::begin(dR_), std::end(dR_), 0.0f);
-    std::fill(std::begin(gL_), std::end(gL_), 0.0f);
-    std::fill(std::begin(gR_), std::end(gR_), 0.0f);
 }
 
 void Flanger::build() noexcept // c_flanger ctor 0x100234 + the Flanger fields
@@ -78,8 +75,11 @@ void Flanger::build() noexcept // c_flanger ctor 0x100234 + the Flanger fields
     w_ = 0;
     retrig_ = false;
     resetFlag_ = true;
+    glide_ = {};
     y_[0] = y_[1] = 0.0f;
     fb_ = 0.0f;
+    feedbackGain_.prepare(fs_);
+    feedbackGain_.setTime(5.0f);
     zeroBuffers();
     rate_ = kTenth;
     depth_ = 100.0f;
@@ -183,6 +183,10 @@ void Flanger::setFeedback(float v) noexcept // kernel slot 8 0xff694, grid [0, 1
         return;
     }
     fb_ = f;
+    if (fresh_ || (quirks_ & kFlangerQuirkStepFeedback) != 0)
+        feedbackGain_.snap(f);
+    else
+        feedbackGain_.setTarget(f);
 }
 
 void Flanger::apply(int k, float v) noexcept // Flanger slot 14 0x1163f0
@@ -234,135 +238,82 @@ void Flanger::setOption(int which, int value) noexcept
 
 void Flanger::reset() noexcept // slot 27 0x1159b0 → kernel slot 2 (FX-261)
 {
+    glide_ = {};
     if (fresh_ || kernelRateFor(quirks_) != kfs_)
         build();
     osc_.setQuirkProfile((quirks_ & kFlangerQuirkFixed44k) != 0 ? kOscQuirkPeriod44k : 0u);
     zeroBuffers();
+    feedbackGain_.snap(fb_);
+    if ((quirks_ & kFlangerQuirkKeepSample) == 0)
+        y_[0] = y_[1] = 0.0f;
 }
 
-void Flanger::prepass() noexcept
+template <bool Vec> void Flanger::delay(float* l, float* r, const float* gains) noexcept
 {
     APP_FX_NOFUSE
-    if (! scalar_) // four lanes (base::simd), bit-equal to the loop below
+    using base::simd::F32x4;
+    const int ln = ln_;
+    for (int ch = 0; ch < 2; ++ch)
     {
-        using base::simd::F32x4;
-        const F32x4 knee = F32x4::splat(kKnee), one = F32x4::splat(1.0f), slope = F32x4::splat(kGSlope),
-                    gsub = F32x4::splat(kGSub);
-        for (int ch = 0; ch < 2; ++ch)
+        float* ring = ring_.data() + ch * cap_;
+        float* x = ch ? r : l;
+        const float* d = ch ? dR_ : dL_;
+        float previous = y_[ch];
+        int w = w_;
+        for (int i = 0; i < N;)
         {
-            const float* d = ch == 0 ? dL_ : dR_;
-            float* g = ch == 0 ? gL_ : gR_;
-            float* fr = ch == 0 ? frL_ : frR_;
-            std::int32_t* ix = ch == 0 ? iL_ : iR_;
-            for (int i = 0; i < N; i += 4)
+            // Below one sample the current write is the newer tap. Keep
+            // it in a register and use the preceding write for the other.
+            if (d[i] < 1.0f)
             {
-                const F32x4 dv = F32x4::load(d + i);
-                const auto iv = truncToInt(dv);
-                iv.store(ix + i);
-                (dv - toFloat(iv)).store(fr + i);
-                const F32x4 slopeG = (one + dv * slope) - gsub;
-                select(lessEqual(dv, knee), slopeG, one).store(g + i);
+                const float input = x[i] + previous * (gains ? gains[i] : fb_);
+                previous = (1.0f - d[i]) * input + d[i] * ring[w == 0 ? ln - 1 : w - 1];
+                ring[w] = input;
+                if (++w == ln)
+                    w = 0;
+                x[i] = previous * delayGain(d[i]);
+                ++i;
+                continue;
             }
+            const int lag = static_cast<int>(d[i]);
+            const int tap = w < lag ? w - lag + ln : w - lag;
+            if constexpr (Vec)
+            {
+                // Both taps must precede all four writes. Equal integer lags
+                // let us read five adjacent samples without a gather.
+                if (lag >= 4 && i + 4 <= N && w + 4 < ln && tap >= 1 && tap + 4 <= ln &&
+                    static_cast<int>(d[i + 1]) == lag && static_cast<int>(d[i + 2]) == lag &&
+                    static_cast<int>(d[i + 3]) == lag)
+                {
+                    const auto dv = F32x4::load(d + i), one = F32x4::splat(1.0f);
+                    const auto f = dv - F32x4::splat(static_cast<float>(lag));
+                    const auto y = (one - f) * F32x4::load(ring + tap) + f * F32x4::load(ring + tap - 1);
+                    const auto gain = gains ? F32x4::load(gains + i) : F32x4::splat(fb_);
+                    const auto prior = F32x4::set(previous, y.lane(0), y.lane(1), y.lane(2));
+                    (F32x4::load(x + i) + prior * gain).store(ring + w);
+                    previous = y.lane(3);
+                    const auto slope = (one + dv * kGSlope) - F32x4::splat(kGSub);
+                    // Every delay in this group is positive. Compare its ordered bits in NEON.
+                    const auto above = greaterThan(bitsOf(dv), bitsOf(F32x4::splat(kKnee)));
+                    (y * select(above, one, slope)).store(x + i);
+                    w += 4;
+                    i += 4;
+                    continue;
+                }
+            }
+            ring[w] = x[i] + previous * (gains ? gains[i] : fb_);
+            if (++w == ln)
+                w = 0;
+            const float f = d[i] - static_cast<float>(lag);
+            previous = (1.0f - f) * ring[tap] + f * ring[tap == 0 ? ln - 1 : tap - 1];
+            x[i] = previous * delayGain(d[i]);
+            ++i;
         }
-        return;
+        y_[ch] = previous;
     }
-    for (int i = 0; i < N; ++i)
-    {
-        gL_[i] = delayGain(dL_[i]);
-        gR_[i] = delayGain(dR_[i]);
-        iL_[i] = static_cast<std::int32_t>(dL_[i]);
-        iR_[i] = static_cast<std::int32_t>(dR_[i]);
-        frL_[i] = dL_[i] - static_cast<float>(iL_[i]);
-        frR_[i] = dR_[i] - static_cast<float>(iR_[i]);
-    }
-}
-
-void Flanger::loopScalar(float* l, float* r) noexcept
-{
-    APP_FX_NOFUSE
-    const int ln = ln_;
-    float* rb0 = ring_.data();
-    float* rb1 = rb0 + cap_;
-    const float fb = fb_;
-    float y0 = y_[0], y1 = y_[1];
-    int w = w_;
-    for (int i = 0; i < N; ++i)
-    {
-        int rL = w - iL_[i];
-        if (rL < 0)
-            rL += ln;
-        int rR = w - iR_[i];
-        if (rR < 0)
-            rR += ln;
-        rb0[w] = l[i] + y0 * fb;
-        rb1[w] = r[i] + y1 * fb;
-        if (++w >= ln)
-            w = 0;
-        float fr = frL_[i];
-        float p = rL < 1 ? rb0[ln - 1] : rb0[rL - 1];
-        y0 = (1.0f - fr) * rb0[rL] + fr * p;
-        fr = frR_[i];
-        p = rR < 1 ? rb1[ln - 1] : rb1[rR - 1];
-        y1 = (1.0f - fr) * rb1[rR] + fr * p;
-        l[i] = y0;
-        r[i] = y1;
-    }
-    w_ = w;
-    y_[0] = y0;
-    y_[1] = y1;
-}
-
-void Flanger::loopVector(float* l, float* r) noexcept // L and R as the two lanes (base::simd), bit-equal to loopScalar
-{
-    using base::simd::F32x2;
-    const int ln = ln_;
-    float* rb0 = ring_.data();
-    float* rb1 = rb0 + cap_;
-    const F32x2 fbv = F32x2::splat(fb_), one = F32x2::splat(1.0f);
-    F32x2 y = F32x2::load(y_);
-    int w = w_;
-    for (int i = 0; i < N; ++i)
-    {
-        int rL = w - iL_[i];
-        if (rL < 0)
-            rL += ln;
-        int rR = w - iR_[i];
-        if (rR < 0)
-            rR += ln;
-        const F32x2 wv = F32x2::set(l[i], r[i]) + y * fbv;
-        rb0[w] = wv.lo();
-        rb1[w] = wv.hi();
-        if (++w >= ln)
-            w = 0;
-        const int pL = rL < 1 ? ln - 1 : rL - 1, pR = rR < 1 ? ln - 1 : rR - 1;
-        const F32x2 t0 = F32x2::set(rb0[rL], rb1[rR]), t1 = F32x2::set(rb0[pL], rb1[pR]);
-        const F32x2 fr = F32x2::set(frL_[i], frR_[i]);
-        y = (one - fr) * t0 + fr * t1;
-        l[i] = y.lo();
-        r[i] = y.hi();
-    }
-    y.store(y_);
-    w_ = w;
-}
-
-void Flanger::gainStage(float* l, float* r) noexcept // after the loop: out *= g(d) per sample (FX-223)
-{
-    APP_FX_NOFUSE
-    if (! scalar_)
-    {
-        using base::simd::F32x4;
-        for (int i = 0; i < N; i += 4)
-        {
-            (F32x4::load(l + i) * F32x4::load(gL_ + i)).store(l + i);
-            (F32x4::load(r + i) * F32x4::load(gR_ + i)).store(r + i);
-        }
-        return;
-    }
-    for (int i = 0; i < N; ++i)
-    {
-        l[i] = l[i] * gL_[i];
-        r[i] = r[i] * gR_[i];
-    }
+    w_ += N;
+    if (w_ >= ln)
+        w_ -= ln;
 }
 
 void Flanger::advance(std::int64_t frames) noexcept
@@ -373,6 +324,11 @@ void Flanger::advance(std::int64_t frames) noexcept
         retrig_ = false;
     }
     osc_.advance(frames);
+    if (frames > 0)
+    {
+        glide_ = {};
+        feedbackGain_.snap(fb_);
+    }
 }
 
 void Flanger::process(float* left, float* right, const ProcessContext& ctx) noexcept // slot 25 0x115f58
@@ -423,13 +379,20 @@ void Flanger::process(float* left, float* right, const ProcessContext& ctx) noex
         osc_.resetPhase(0.0f);
         retrig_ = false;
     }
-    osc_.process(dL_, dR_, N);
-    prepass();
-    if (scalar_)
-        loopScalar(left, right);
+    if ((quirks_ & kFlangerQuirkStepDelay) != 0)
+        osc_.process(dL_, dR_, N);
     else
-        loopVector(left, right);
-    gainStage(left, right);
+        osc_.processDelay(dL_, dR_, N, glide_);
+    // Ramp only the loop gain. Repeated knob posts leave the ramp in
+    // progress, and both channels use the same value for each frame.
+    alignas(16) float gains[N];
+    const bool moving = feedbackGain_.ramping();
+    if (moving)
+        feedbackGain_.block(gains, N);
+    if (scalar_)
+        delay<false>(left, right, moving ? gains : nullptr);
+    else
+        delay<true>(left, right, moving ? gains : nullptr);
 }
 } // namespace fx
 

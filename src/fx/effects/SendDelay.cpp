@@ -59,10 +59,9 @@ void SendDelay::prepare(double sampleRate, int)
 {
     fs_ = sampleRate;
     colour_.prepare(sampleRate);
-    bytes_ = modL_.prepare(sampleRate, kMaxMs) + modR_.prepare(sampleRate, kMaxMs);
+    bytes_ = mod_.prepare(sampleRate, kMaxMs);
     const int n = rampSamples(sampleRate);
-    fbL_.prepareSamples(sampleRate, n);
-    fbR_.prepareSamples(sampleRate, n);
+    fb_.prepareSamples(sampleRate, n);
     direct_.prepareSamples(sampleRate, n);
     cross_.prepareSamples(sampleRate, n);
     hiCut_.prepare(SteppedIir1::Kind::LowPass, sampleRate, 1000, 2000.0, 20000.0);
@@ -78,16 +77,14 @@ void SendDelay::init() noexcept // the constructor 0x1054ac
     sync_.init(0);
     colour_.reset(false);
     bpm_.init(120.0f);
-    baseTL_ = baseTR_ = 1.0f;
-    baseGL_ = baseGR_ = 0.0f;
+    baseTime_ = 1.0f;
+    baseGain_ = 0.0f;
     syncV_ = 0;
     bpmV_ = 120.0f;
     timeV_ = 0.5f;
-    dirty_ = false;
-    modL_.init();
-    modR_.init();
-    fbL_.snap(0.0f);
-    fbR_.snap(0.0f);
+    pendingTone_ = pendingParams_ = true;
+    mod_.init(true); // retain the mono lines' 50 ms constructor rounding
+    fb_.snap(0.0f);
     direct_.snap(1.0f);
     cross_.snap(0.0f);
     hiCut_.init();
@@ -97,13 +94,21 @@ void SendDelay::init() noexcept // the constructor 0x1054ac
 void SendDelay::setParam(int index, float value01) noexcept
 {
     if (index >= 0 && index < base::kKnobs)
+    {
         p_[index].set(value01);
+        if (index != 0)
+            pendingTone_ = true;
+        pendingParams_ = true;
+    }
 }
 
 void SendDelay::setOption(int which, int value) noexcept
 {
     if (which == kOptSync)
+    {
         sync_.set(static_cast<float>(value));
+        pendingParams_ = true;
+    }
     else if (which == kOptMode)
         colour_.set(value == 1);
     else if (which == kClearState && value != 0)
@@ -112,28 +117,30 @@ void SendDelay::setOption(int which, int value) noexcept
 
 void SendDelay::applyParams() noexcept
 {
+    bool timeChanged = false;
     if (sync_.changed())
     {
         syncV_ = sync_.get();
-        dirty_ = true;
+        timeChanged = true;
     }
     if (bpm_.changed())
     {
         bpmV_ = bpm_.get();
-        dirty_ = true;
+        timeChanged = true;
     }
     if (p_[0].changed())
     {
         timeV_ = p_[0].get();
-        dirty_ = true;
+        timeChanged = true;
     }
-    if (dirty_) // the same time into DelayTimeLch and DelayTimeRch (F117: no separate L/R times, FX-763)
+    if (timeChanged) // the same time into DelayTimeLch and DelayTimeRch (F117: no separate L/R times, FX-763)
     {
         const float ms = syncV_ != 0 ? syncMs(timeV_, bpmV_) : freeMs(timeV_);
-        baseTL_ = baseTR_ = ms;
-        dirty_ = false;
+        baseTime_ = ms;
     }
-    baseGL_ = baseGR_ = p_[1].get(); // unquantised (F116)
+    if (! pendingTone_)
+        return;
+    baseGain_ = p_[1].get(); // unquantised (F116)
     hiCut_.setStep(hiCutStepOf(p_[2].get()));
     loCut_.setStep(loCutStepOf(p_[3].get()));
 }
@@ -142,20 +149,19 @@ void SendDelay::applyBase() noexcept
 {
     APP_FX_NOFUSE
     const float c = p_[4].get(); // Spread, read directly by the base
-    if (! dsp::nearlyEqual(baseTL_, modL_.ms()))
-        modL_.setDelay(baseTL_);
-    if (! dsp::nearlyEqual(baseGL_, fbL_.target()))
-        fbL_.setTarget(baseGL_);
-    if (! dsp::nearlyEqual(baseTR_, modR_.ms()))
-        modR_.setDelay(baseTR_);
-    if (! dsp::nearlyEqual(baseGR_, fbR_.target()))
-        fbR_.setTarget(baseGR_);
+    if (! dsp::nearlyEqual(baseTime_, mod_.ms()))
+        mod_.setDelay(baseTime_);
+    if (! pendingTone_)
+        return;
+    if (! dsp::nearlyEqual(baseGain_, fb_.target()))
+        fb_.setTarget(baseGain_);
     direct_.setTarget(1.0f - c);
     cross_.setTarget(c);
 }
 
 void SendDelay::reset() noexcept // slot 27 0x1049fc → 0x104a04: slot 8, then 0x104108 (slot 8, module resets, ramps)
 {
+    pendingTone_ = true;
     if ((quirks_ & kDelayQuirkCtorTime) == 0) // Sixteen (FX-782 fix, FX-056): the stored values apply first
     {
         for (auto& p : p_)
@@ -166,14 +172,13 @@ void SendDelay::reset() noexcept // slot 27 0x1049fc → 0x104a04: slot 8, then 
     }
     applyBase();
     applyBase();
+    pendingTone_ = pendingParams_ = true;
     colour_.reset(colour_.tape());
     const bool referenceTime = (quirks_ & kDelayQuirkGatedTime) != 0;
     const bool stale = (quirks_ & kDelayQuirkStaleRing) != 0;
     warmUp_ = (quirks_ & kDelayQuirkWarmUp) != 0;
-    modL_.reset(stale, warmUp_, referenceTime);
-    fbL_.snap(fbL_.target());
-    modR_.reset(stale, warmUp_, referenceTime);
-    fbR_.snap(fbR_.target());
+    mod_.reset(stale, warmUp_, referenceTime);
+    fb_.snap(fb_.target());
     direct_.snap(direct_.target());
     cross_.snap(cross_.target());
     if (! stale) // Sixteen (FX-781): no pre-reset audio, the filter states go with the rings (FX-761 keeps them)
@@ -185,48 +190,60 @@ void SendDelay::reset() noexcept // slot 27 0x1049fc → 0x104a04: slot 8, then 
 
 template <bool Vec> void SendDelay::run(float* left, float* right, float bpm) noexcept // slot 25 0x104e90
 {
-    bpm_.set(bpm);
-    applyParams();
-    applyBase(); // the core 0x104a30 starts with slot 8
+    if (pendingParams_ || bpm != bpm_.get())
+    {
+        bpm_.set(bpm);
+        applyParams();
+        applyBase();
+        // Reference time changes can remain pending through several gate blocks.
+        pendingParams_ = mod_.pending();
+        pendingTone_ = false;
+    }
     constexpr int n = base::kBlockFrames;
     int pos = 0;
     while (n - pos > 0) // chunks end where the left line's read would pass its delay (F117)
     {
-        const int ch = modL_.chunk();
+        const int ch = mod_.chunk();
         const int c = ch < n - pos ? ch : n - pos;
         float* a = s0_ + pos;
         float* b = s1_ + pos;
-        float* l1[1] = {a};
-        float* r1[1] = {b};
-        modL_.read<Vec>(l1, c, warmUp_, colour_.tape());
-        modR_.read<Vec>(r1, c, warmUp_, colour_.tape());
-        float* xa = s5_ + pos; // cross · (yL, yR)
-        float* xb = s4_ + pos;
-        copy<Vec>(xa, a, c);
-        copy<Vec>(xb, b, c);
-        smoothMul<Vec>(cross_, xa, xb, c);
-        smoothMul<Vec>(direct_, a, b, c); // direct · (yL, yR)
-        add<Vec>(a, xb, c);               // L' = d·yL + x·yR
-        add<Vec>(b, xa, c);               // R' = d·yR + x·yL
+        float* wet[2] = {a, b};
+        mod_.read<Vec>(wet, c, warmUp_, colour_.tape());
+        if (Vec && ! cross_.ramping() && ! direct_.ramping() && c == base::kBlockFrames)
+        {
+            // Read each pair once, before either channel's cross-feed overwrites it.
+            using base::simd::F32x4;
+            const float d = direct_.steady(), x = cross_.steady();
+            if (d == 0.0f && x == 1.0f)
+                std::swap(a, b);
+            else if (d != 1.0f || x != 0.0f)
+            {
+                for (int k = 0; k < base::kBlockFrames; k += 4)
+                {
+                    const auto l = F32x4::load(a + k), r = F32x4::load(b + k);
+                    const auto zero = F32x4::zero();
+                    ((d == 0.0f ? zero : l * d) + (x == 0.0f ? zero : r * x)).store(a + k);
+                    ((d == 0.0f ? zero : r * d) + (x == 0.0f ? zero : l * x)).store(b + k);
+                }
+            }
+        }
+        else
+        {
+            float* xa = s2_ + pos; // cross · (yL, yR)
+            float* xb = s3_ + pos;
+            copy<Vec>(xa, a, c);
+            copy<Vec>(xb, b, c);
+            smoothMul<Vec>(cross_, xa, xb, c);
+            smoothMul<Vec>(direct_, a, b, c); // direct · (yL, yR)
+            add<Vec>(a, xb, c);               // L' = d·yL + x·yR
+            add<Vec>(b, xa, c);               // R' = d·yR + x·yL
+        }
         hiCut_.process<Vec>(a, b, c);
         loCut_.process<Vec>(a, b, c);
         colour_.process(a, b, c);
-        float* fa = s2_ + pos;
-        float* fb = s3_ + pos;
-        copy<Vec>(fa, a, c);
-        copy<Vec>(fb, b, c);
-        smoothMul<Vec>(fbL_, fa, nullptr, c);
-        smoothMul<Vec>(fbR_, fb, nullptr, c);
-        add<Vec>(fa, left + pos, c);
-        add<Vec>(fb, right + pos, c);
-        const float* wl[1] = {fa};
-        const float* wr[1] = {fb};
-        modL_.write(wl, c);
-        modR_.write(wr, c);
+        mod_.finish<Vec>(fb_, left + pos, right + pos, a, b, c);
         pos += c;
     }
-    copy<Vec>(left, s0_, n); // wet only: (L', R') after both filters
-    copy<Vec>(right, s1_, n);
 }
 
 void SendDelay::processScalar(float* left, float* right, float bpm) noexcept

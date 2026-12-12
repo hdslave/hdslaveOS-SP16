@@ -12,7 +12,8 @@
 //               w = blend·t; y = f32(f32(w·c) + f32((1 − w)·s))·0.7  — the branch-free form of the reference's
 //               clamp branches (bit-identical: at u = ±1 the formula gives s = c = ±1, t = 0)          (FX-1022/1023)
 // Reference profile: parameters apply at once (FX-1020). DriftOS: drive and filter coefficients ramp over one block
-// after a live edit; steady-state shaping and filter math are unchanged.
+// after a live edit. The driven clipper averages four points along each sample interval to reduce
+// aliasing. The dry path is unchanged and there is no look-ahead.
 //
 // Knobs k: 0 drive (40v dB), 1 tone (output LPF), 2 lo freq (input HPF), 3 hi freq (pre-clip LPF), 4 dynamics
 // (threshold), 5 mix (the shell's). Page order: drive, lo freq, hi freq, dynamics, tone, mix. No options, no tempo,
@@ -23,11 +24,12 @@
 //                          (research distortion.md "Lifecycle", F073; our quirk bit); Sixteen: the real fs.
 //   kDistQuirkCtorCoefs    FX-1082: the kernel's initial coefficients come from the constructor's −2π·50 / −2π·20000
 //                          literals, 1 ulp off the setters' values; Sixteen: the setters' formula.
+//   kDistQuirkPointClip    sample the curve once per frame at all drives, as in the original model.
 // FX-1080 (dead zone at ≥ 20 dB drive) is kept as character in both profiles; FX-1081 (initial threshold 0.1) is
 // unreachable (the shell always sends the parameters first, FX-056).
 //
-// NEON: the three one-poles run L/R in two lanes, the clipper 4 samples per vector; the auto-gain is scalar
-// and branchy. Budget 14k cycles / 64-frame block on the A9, the dearest insert (FX-051; tests/bench/fx/distortion.cpp).
+// NEON: the three one-poles run L/R in two lanes, the point clipper 4 samples per vector.
+// Budget 14k cycles / 64-frame block on the A9 (FX-051; tests/bench/bench_fx.cpp).
 #pragma once
 
 #include "base/Limits.h"
@@ -39,6 +41,7 @@ namespace fx
 {
 constexpr std::uint32_t kDistQuirkFixed44k = 1u << 0;  // research F073 (our quirk bit)
 constexpr std::uint32_t kDistQuirkCtorCoefs = 1u << 1; // FX-1082
+constexpr std::uint32_t kDistQuirkPointClip = 1u << 2;
 
 class Distortion final : public EffectBase
 {
@@ -74,7 +77,7 @@ private:
     void highPass(float* l, float* r) noexcept;
     void lowPass(OnePole& f, float* l, float* r) noexcept;
     void autoGainStage(float* l, float* r) noexcept;
-    void clipStage(float* x) noexcept;
+    void clipStage(float* x, float& previous) noexcept;
     void snapControls() noexcept;
 
     double fs_ = 44100.0;
@@ -87,6 +90,7 @@ private:
     float g_ = 1.0f, inc_ = 1.0f, dec_ = 1.0f;
     int reload_ = 882, hold_ = 882;
     OnePole out_, hp_, pre_;
+    float history_[2]{};
     bool scalar_ = false;
 };
 } // namespace fx

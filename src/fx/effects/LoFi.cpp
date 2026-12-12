@@ -302,9 +302,7 @@ void LoFi::init() noexcept // constructor 0xfd640 (fs, block)
     preT_ = preC_ = 1.0f;
     preInc_ = 0.0f;
     preCnt_ = 0;
-    bits_ = 32;
-    scale_ = 256.0f;
-    inv_ = 1.0f / 256.0f;
+    scale_ = inv_ = 0.0f;
     shPhase_ = 1.0f;
     shStep_ = 1.0f;
     shHold_[0] = shHold_[1] = 0.0f;
@@ -334,6 +332,8 @@ void LoFi::prepare(double sampleRate, int)
 
 void LoFi::setQuirkProfile(std::uint32_t mask) noexcept
 {
+    if (((quirks_ ^ mask) & kLoFiQuirkReductionOff) != 0 && p_[1].cur == 1.0f)
+        p_[1].last = std::numeric_limits<float>::quiet_NaN();
     quirks_ = mask;
     if (pristine_)
         applyStartUpProfile();
@@ -389,10 +389,10 @@ void LoFi::applyParams() noexcept // 0xfb20c (order: PREAMP, BITDEPTH, REDUCTION
     {
         int i = rnd(static_cast<double>(p_[2].cur * kM.g0));
         i = i < 0 ? 0 : (i > 17 ? 17 : i); // FX-982
-        bits_ = kBits[i];
-        if (bits_ < 31)
+        const int bits = kBits[i];
+        if (bits < 31)
         {
-            scale_ = static_cast<float>(1 << bits_);
+            scale_ = static_cast<float>(1 << bits);
             inv_ = 1.0f / scale_;
         }
         else
@@ -404,9 +404,18 @@ void LoFi::applyParams() noexcept // 0xfb20c (order: PREAMP, BITDEPTH, REDUCTION
     if (p_[1].changed())
     {
         const float v = p_[1].cur;
-        const auto r = static_cast<float>(std::pow(1000.0000610351562, static_cast<double>(v)) * 44.099998474121094);
-        const int rate = rnd(static_cast<double>(r));
-        shStep_ = (rate > fsInt_ || rate <= 0) ? 1.0f : static_cast<float>(fsInt_) / static_cast<float>(rate);
+        if (v == 1.0f && (quirks_ & kLoFiQuirkReductionOff) == 0)
+        {
+            // OFF cancels even a long hold already in progress, at every engine rate.
+            shStep_ = 1.0f;
+            shPhase_ = 0.0f;
+        }
+        else
+        {
+            const auto r = static_cast<float>(std::pow(1000.0000610351562, static_cast<double>(v)) * 44.099998474121094);
+            const int rate = rnd(static_cast<double>(r));
+            shStep_ = (rate > fsInt_ || rate <= 0) ? 1.0f : static_cast<float>(fsInt_) / static_cast<float>(rate);
+        }
     }
     if (p_[3].changed())
     {
@@ -509,57 +518,79 @@ void LoFi::preamp(float* l, float* r, int n) noexcept // 0xfb6e4
         }
 }
 
+namespace
+{
+// A bit-depth edit shares the root between the two quantizers. A zero scale means OFF.
+float crushSample(float v, float scale, float inv, float old, float oldInv, int frame) noexcept
+{
+    APP_FX_NOFUSE
+    const float sg = v > 0.0f ? 1.0f : -1.0f;
+    const float a = std::sqrt(v * sg);
+    const float q1 = static_cast<float>(static_cast<std::int32_t>(scale * a)) * inv;
+    const float to = scale > 0.0f ? sg * (q1 * q1) : v;
+    if (old == scale)
+        return to;
+    const float q0 = static_cast<float>(static_cast<std::int32_t>(old * a)) * oldInv;
+    const float from = old > 0.0f ? sg * (q0 * q0) : v;
+    return from + (static_cast<float>(frame) / base::kBlockFrames) * (to - from);
+}
+} // namespace
+
 void LoFi::crush(float* l, float* r, int n) noexcept // 0xfaf28: s·(trunc(2^b·√|x|)·2^−b)²
 {
     APP_FX_NOFUSE
     const float sc = scale_, inv = inv_;
     float* ch[2] = {l, r};
-    if (! scalar_) // four lanes (base::simd) around the scalar square roots (ARMv7 NEON has none), bit-equal
-    {
-        using base::simd::F32x4;
-        alignas(16) float a[dsp::kMaxBlock];
-        const F32x4 one = F32x4::splat(1.0f), mone = F32x4::splat(-1.0f), zero = F32x4::zero();
-        const int body = n - n % 4;
-        for (float* x : ch)
-        {
-            for (int i = 0; i < body; i += 4)
-                abs(F32x4::load(x + i)).store(a + i);
-            for (int i = body; i < n; ++i)
-                a[i] = dsp::absf(x[i]);
-            for (int i = 0; i < n; ++i) // VFP vsqrt.f32: exact
-                a[i] = std::sqrt(a[i]);
-            for (int i = 0; i < body; i += 4)
-            {
-                const F32x4 v = F32x4::load(x + i);
-                const F32x4 q = toFloat(truncToInt(F32x4::load(a + i) * sc)) * inv;
-                const F32x4 sg = select(greaterThan(v, zero), one, mone);
-                (sg * (q * q)).store(x + i);
-            }
-            for (int i = body; i < n; ++i)
-            {
-                const float sg = x[i] > 0.0f ? 1.0f : -1.0f;
-                const float q = static_cast<float>(static_cast<std::int32_t>(sc * a[i])) * inv;
-                x[i] = sg * (q * q);
-            }
-        }
+    const float old = previousScale_;
+    const bool blend = old != sc;
+    if (! blend && sc == 0.0f)
         return;
-    }
+    const float oldInv = blend && old > 0.0f ? 1.0f / old : 0.0f;
+    const int body = scalar_ ? 0 : n - n % 4;
     for (float* x : ch)
-        for (int i = 0; i < n; ++i)
+    {
+        // One exact scalar root per sample (ARMv7 NEON has no sqrt). During edits
+        // both depths share it, including when one end of the fade is OFF.
+        using base::simd::F32x4;
+        const F32x4 one = F32x4::splat(1.0f), mone = F32x4::splat(-1.0f);
+        for (int i = 0; i < body; i += 4)
         {
-            const float v = x[i];
-            const float sg = v > 0.0f ? 1.0f : -1.0f;
-            const float a = std::sqrt(v * sg);
-            const float q = static_cast<float>(static_cast<std::int32_t>(sc * a)) * inv;
-            x[i] = sg * (q * q);
+            const F32x4 v = F32x4::load(x + i);
+            const F32x4 roots = F32x4::set(std::sqrt(std::abs(x[i])), std::sqrt(std::abs(x[i + 1])),
+                                           std::sqrt(std::abs(x[i + 2])), std::sqrt(std::abs(x[i + 3])));
+            const F32x4 sg = select(greaterThan(v, F32x4::zero()), one, mone);
+            const F32x4 q = toFloat(truncToInt(roots * sc)) * inv;
+            F32x4 out = sg * (q * q);
+            if (blend)
+            {
+                const F32x4 q0 = toFloat(truncToInt(roots * old)) * oldInv;
+                const F32x4 from = old > 0.0f ? sg * (q0 * q0) : v;
+                const F32x4 to = sc > 0.0f ? out : v;
+                const float offset = static_cast<float>(blendAt_ + i);
+                const F32x4 frames = F32x4::splat(offset) + F32x4::set(0.0f, 1.0f, 2.0f, 3.0f);
+                out = from + (frames * (1.0f / base::kBlockFrames)) * (to - from);
+            }
+            out.store(x + i);
         }
+        for (int i = body; i < n; ++i)
+            x[i] = crushSample(x[i], sc, inv, old, oldInv, blendAt_ + i);
+    }
+    if (blend)
+        blendAt_ += n; // a filter-position change may split this block across two chain() calls
 }
 
-void LoFi::sampleHold(float* l, float* r, int n) noexcept // inline in 0xfbf64
+template <bool sparse> void LoFi::sampleHold(float* l, float* r, int n) noexcept
 {
     APP_FX_NOFUSE
     float ph = shPhase_;
     const float st = shStep_;
+    if (st == 1.0f && ph == 0.0f && n > 0)
+    {
+        shHold_[0] = l[n - 1];
+        shHold_[1] = r[n - 1];
+        return;
+    }
+    const float old = previousScale_, oldInv = old > 0.0f ? 1.0f / old : 0.0f;
     float hl = shHold_[0], hr = shHold_[1];
     for (int j = 0; j < n; ++j)
     {
@@ -568,14 +599,18 @@ void LoFi::sampleHold(float* l, float* r, int n) noexcept // inline in 0xfbf64
             ph = ph + st;
             hl = l[j];
             hr = r[j];
+            if constexpr (sparse)
+            {
+                hl = crushSample(hl, scale_, inv_, old, oldInv, blendAt_ + j);
+                hr = crushSample(hr, scale_, inv_, old, oldInv, blendAt_ + j);
+            }
         }
-        else
-        {
-            l[j] = hl;
-            r[j] = hr;
-        }
+        l[j] = hl;
+        r[j] = hr;
         ph = ph - 1.0f;
     }
+    if constexpr (sparse)
+        blendAt_ += n;
     shPhase_ = ph;
     shHold_[0] = hl;
     shHold_[1] = hr;
@@ -585,27 +620,29 @@ void LoFi::chain(float* l, float* r, int n) noexcept // 0xfbf64
 {
     posGate_.apply(l, r, n);
     if (posCur_ == 0)
-    {
         filt_.process(l, r, n, scalar_);
-        preamp(l, r, n);
-        if (bits_ < 32)
-            crush(l, r, n);
-        sampleHold(l, r, n);
-    }
+    preamp(l, r, n);
+    // At low rates, quantize only the captures. The preamp and filter must
+    // still advance on every frame, including across a position change.
+    if (! scalar_ && shStep_ >= 2.0f && (scale_ > 0.0f || previousScale_ > 0.0f))
+        sampleHold<true>(l, r, n);
     else
     {
-        preamp(l, r, n);
-        if (bits_ < 32)
-            crush(l, r, n);
-        sampleHold(l, r, n);
-        filt_.process(l, r, n, scalar_);
+        crush(l, r, n);
+        sampleHold<false>(l, r, n);
     }
+    if (posCur_ != 0)
+        filt_.process(l, r, n, scalar_);
 }
 
 void LoFi::process(float* left, float* right, const ProcessContext&) noexcept // slot 25 0xfc0f4
 {
     constexpr int n = base::kBlockFrames;
+    previousScale_ = scale_;
     applyParams();
+    if (pristine_ || (quirks_ & kLoFiQuirkStepBits) != 0)
+        previousScale_ = scale_;
+    blendAt_ = 0;
     pristine_ = false;
     bool done = false;
     if (posGate_.ramping())

@@ -80,7 +80,7 @@ constexpr int vectorEnd(int n) noexcept
     return n > 0 ? n - n % 4 : 0;
 }
 
-inline float peakDetect(const float* l, const float* r, int n, int& pos) noexcept
+inline float peakDetect(const float* l, const float* r, int n, int& pos, float& inL, float& inR) noexcept
 {
     // Per lane: the largest value and the index of its first occurrence (strictly greater replaces), then across lanes
     // the largest value with the smallest index — the scalar loop's result for finite input.
@@ -88,7 +88,7 @@ inline float peakDetect(const float* l, const float* r, int n, int& pos) noexcep
     using base::simd::I32x4;
     const int nv = vectorEnd(n);
     const F32x4 floor = F32x4::splat(kLevelFloor);
-    F32x4 best = F32x4::zero();
+    F32x4 best = F32x4::zero(), peakL = best, peakR = best;
     I32x4 idx = I32x4::set(0, 1, 2, 3);
     I32x4 bestIdx = idx;
     const I32x4 four = I32x4::splat(4);
@@ -96,12 +96,17 @@ inline float peakDetect(const float* l, const float* r, int n, int& pos) noexcep
     {
         const F32x4 a = abs(F32x4::load(l + i));
         const F32x4 b = abs(F32x4::load(r + i));
+        peakL = max(peakL, a);
+        peakR = max(peakR, b);
         const F32x4 m = max(max(a, b), floor);
-        const auto gt = greaterThan(m, best);
+        // Both magnitudes are nonnegative. Integer comparison avoids four scalar tests on ARMv7.
+        const auto gt = greaterThan(bitsOf(m), bitsOf(best));
         best = select(gt, m, best);
         bestIdx = select(gt, idx, bestIdx);
         idx = idx + four;
     }
+    inL = horizontalMax(peakL);
+    inR = horizontalMax(peakR);
     float bv[4];
     int bi[4];
     best.store(bv);
@@ -119,6 +124,8 @@ inline float peakDetect(const float* l, const float* r, int n, int& pos) noexcep
     for (int i = nv; i < n; ++i) // tail (n % 4 != 0): later samples win only when strictly greater
     {
         float a = absf(l[i]), b = absf(r[i]);
+        inL = a > inL ? a : inL;
+        inR = b > inR ? b : inR;
         if (a <= b)
             a = b;
         if (a < kLevelFloor)
@@ -130,6 +137,12 @@ inline float peakDetect(const float* l, const float* r, int n, int& pos) noexcep
         }
     }
     return peak;
+}
+
+inline float peakDetect(const float* l, const float* r, int n, int& pos) noexcept
+{
+    float inL, inR;
+    return peakDetect(l, r, n, pos, inL, inR);
 }
 
 inline void applyGain(const float* g, const float* inL, const float* inR, float* outL, float* outR, int n) noexcept

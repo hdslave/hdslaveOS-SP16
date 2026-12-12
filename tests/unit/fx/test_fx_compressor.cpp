@@ -10,6 +10,7 @@
 
 #include <catch_amalgamated.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <random>
@@ -185,6 +186,95 @@ TEST_CASE("fx.compressor: declared latency = the look-ahead delay, measured (FX-
     }
 }
 
+TEST_CASE("fx.compressor: parallel look-ahead mixes a single time-aligned impulse", "[fx][compressor]")
+{
+    const auto* d = fx::EffectRegistry::builtin().find("compressor");
+    REQUIRE(d != nullptr);
+    for (const auto fs : {44100, 48000, 96000})
+        for (auto kind : {fx::SlotKind::Master, fx::SlotKind::Send, fx::SlotKind::Insert})
+            for (bool reference : {false, true})
+            {
+                INFO("rate " << fs << " slot " << static_cast<int>(kind) << " reference " << reference);
+                Compressor c;
+                c.prepare(fs, N);
+                fx::FxShell shell;
+                alignas(16) float sl[N], sr[N], l[N], r[N];
+                shell.prepare(c, d->shell, fs, kind, sl, sr);
+                shell.setQuirkProfile(reference ? fx::kQuirkProfileReference : fx::kQuirkProfileSixteen);
+                shell.setParam(0, 1.0f);
+                shell.setParam(5, 0.5f);
+                shell.setOption(Compressor::kOptLookAhead, 1);
+                shell.activate(false);
+                const int delay = 2 * fs / 1000;
+                REQUIRE(c.latencySamples() == delay);
+                for (int b = -12; b < 5; ++b)
+                {
+                    std::fill_n(l, N, 0.0f);
+                    std::fill_n(r, N, 0.0f);
+                    if (b == 0)
+                    {
+                        l[13] = 0.5f;
+                        r[13] = -0.25f;
+                    }
+                    shell.process(l, r, fxtest::context(fs));
+                    if (b < 0)
+                        continue;
+                    for (int i = 0; i < N; ++i)
+                    {
+                        const int t = b * N + i - 13;
+                        const float want = reference ? (t == 0 || t == delay ? 0.25f : 0.0f)
+                                                     : (t == delay ? 0.5f : 0.0f);
+                        REQUIRE(std::abs(l[i] - want) < 1.0e-6f);
+                        REQUIRE(std::abs(r[i] + 0.5f * want) < 1.0e-6f);
+                    }
+                }
+            }
+}
+
+TEST_CASE("fx.compressor: a neutral parallel mix follows both sides of a live look-ahead change", "[fx][compressor]")
+{
+    const auto* d = fx::EffectRegistry::builtin().find("compressor");
+    REQUIRE(d != nullptr);
+    for (double fs : {44100.0, 48000.0, 96000.0})
+    {
+        auto render = [&](float mix)
+        {
+            Compressor c;
+            fx::FxShell shell;
+            alignas(16) float sl[N], sr[N], l[N], r[N];
+            c.prepare(fs, N);
+            shell.prepare(c, d->shell, fs, fx::SlotKind::Master, sl, sr);
+            shell.setParam(0, 1.0f);
+            shell.setParam(5, mix);
+            shell.activate(false);
+            const auto input = noise(48 * N, 17, 0.35f);
+            std::vector<float> out;
+            for (int b = 0; b < 48; ++b)
+            {
+                if (b == 8 || b == 22)
+                    shell.setOption(Compressor::kOptLookAhead, 1);
+                if (b == 20 || b == 34)
+                    shell.setOption(Compressor::kOptLookAhead, 0);
+                std::memcpy(l, input.data() + b * N, sizeof l);
+                std::memcpy(r, input.data() + b * N, sizeof r);
+                shell.process(l, r, fxtest::context(fs));
+                if (b >= 8)
+                    out.insert(out.end(), l, l + N);
+            }
+            return out;
+        };
+        const auto wet = render(1.0f);
+        for (float mix : {0.0f, 0.25f, 0.5f, 0.75f})
+        {
+            const auto parallel = render(mix);
+            float error = 0.0f;
+            for (std::size_t i = 0; i < wet.size(); ++i)
+                error = std::max(error, std::abs(wet[i] - parallel[i]));
+            CHECK(error < 1.0e-6f);
+        }
+    }
+}
+
 TEST_CASE("fx.compressor: reset (activation) uses make-up 1 until the next block (FX-1161)", "[fx][compressor]")
 {
     Compressor c;
@@ -267,4 +357,74 @@ TEST_CASE("fx.compressor: the detector sees the undelayed input; the gain leads 
     CHECK(y[arrive - 1] == 0.0f);
     CHECK(y[arrive] > 0.0f);
     CHECK(y[arrive] < 0.8f * 0.5f); // already reduced when the step reaches the output
+}
+
+TEST_CASE("fx.compressor: fast levels and hard-knee targets retain double libm rounding", "[fx][compressor]")
+{
+    Compressor c;
+    c.prepare(44100.0, N);
+    c.setParam(0, thr(-30));
+    c.setParam(1, ratio(4));
+    c.setOption(Compressor::kOptKnee, 0);
+    c.setOption(Compressor::kOptDetect, 0);
+    alignas(16) float l[N], r[N];
+    for (int i = 0; i < 1024; ++i)
+    {
+        const float peak = i == 0 ? 1.0f : 0.04f + static_cast<float>(i) / 937.0f;
+        const int gain = i % 51;
+        c.setParam(4, static_cast<float>(gain) / 50.0f);
+        c.reset();
+        std::fill_n(l, N, peak);
+        std::fill_n(r, N, -0.5f * peak);
+        c.processVector(l, r);
+        const float level = static_cast<float>(20.0 * std::log10(static_cast<double>(peak)));
+        const float output = -30.0f + (level + 30.0f) * 0.25f;
+        const float power = (level - output) * -0.05f;
+        REQUIRE(c.levelDb() == level);
+        REQUIRE(c.targetGain() == static_cast<float>(std::pow(10.0, static_cast<double>(power))));
+        REQUIRE(c.makeup() == static_cast<float>(std::pow(10.0, static_cast<double>(static_cast<float>(gain) * 0.05f))));
+    }
+}
+
+TEST_CASE("fx.compressor: live look-ahead eases both ends and retraces a partial fade", "[fx][compressor]")
+{
+    for (double fs : {44100.0, 48000.0, 96000.0})
+        for (auto mask : {fx::kQuirkProfileSixteen, fx::kQuirkProfileReference})
+        {
+            CAPTURE(fs, mask);
+            Compressor c;
+            c.prepare(fs, N);
+            c.setQuirkProfile(mask);
+            c.setParam(0, 1.0f);
+            c.setParam(4, 0.0f);
+            c.reset();
+            const auto input = noise(24 * N, 52, 0.25f);
+            const int delay = c.lookAheadDelay();
+            const float step = static_cast<float>(1000.0 / static_cast<double>(static_cast<float>(fs) * 3.3333333f));
+            float phase = 1.0f;
+            for (int b = 0; b < 24; ++b)
+            {
+                const bool on = b == 5 || (b >= 8 && b < 16);
+                c.setOption(Compressor::kOptLookAhead, on);
+                alignas(16) float l[N], r[N];
+                for (int i = 0; i < N; ++i)
+                {
+                    l[i] = input[b * N + i];
+                    r[i] = -l[i];
+                }
+                c.process(l, r, fxtest::context(fs));
+                float error = 0.0f;
+                for (int i = 0; i < N; ++i)
+                {
+                    const int t = b * N + i;
+                    phase = std::clamp(phase + (on ? -step : step), 0.0f, 1.0f);
+                    const float f = mask == fx::kQuirkProfileReference ? phase : phase * phase * (3.0f - 2.0f * phase);
+                    const float past = t >= delay ? input[t - delay] : 0.0f;
+                    const float expected = past * (1.0f - f) + input[t] * f;
+                    error = std::max({error, std::abs(l[i] - expected), std::abs(r[i] + expected)});
+                }
+                CAPTURE(b);
+                CHECK(error < 1.0e-6f);
+            }
+        }
 }

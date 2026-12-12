@@ -199,3 +199,29 @@ TEST_CASE("oscillator: the sine stays within ±1 through 10,000 blocks of renorm
         CHECK(std::fabs(static_cast<double>(r[i]) - std::cos((i + 2) * w)) < 1e-6);
     }
 }
+
+TEST_CASE("osc: triangle blocks follow individual steps at fractional counters and wraps", "[fx][osc]")
+{
+    for (float hz : {0.0123f, 5.7f, 131.7f})
+    {
+        ModOscillator a;
+        REQUIRE(a.init(ModOscillator::kTriangle, hz, 44100.0));
+        REQUIRE(a.setPhaseOffset(0.47f));
+        REQUIRE(a.resetPhase(0.973f));
+        a.setSmoothingOff(true);
+        a.setAmplitude(0.5f);
+        a.setOffset(0.5f);
+        auto b = a;
+        for (int block = 0; block < 83; ++block)
+        {
+            const int n = block % 3 == 0 ? N - 3 : N;
+            float l[N], r[N], x[N], y[N];
+            a.process(l, r, n);
+            for (int i = 0; i < n; ++i)
+                b.process(x + i, y + i, 1);
+            REQUIRE(std::memcmp(l, x, static_cast<std::size_t>(n) * sizeof(float)) == 0);
+            REQUIRE(std::memcmp(r, y, static_cast<std::size_t>(n) * sizeof(float)) == 0);
+            REQUIRE(a.counter() == b.counter());
+        }
+    }
+}

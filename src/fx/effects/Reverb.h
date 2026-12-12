@@ -19,11 +19,13 @@
 //   3 damping     step = trunc(1 + 99(1 − v)) → fd = 2000·9^((step − 1)/99) Hz, at most min(18 kHz, 0.4·fs)
 //   4 spread      stereo width 1 + v (mid/side: 1 = the network's own image, 2 = the side doubled)
 //   5 mix         the shell's
+// Live Time and Spread edits ramp input gain and stereo width over 3.33 ms. The late-field filters
+// interpolate between block targets as Room, Time or Damping moves. Reset and wake snap to the targets.
 //
 // CPU (the point of the design: up to 16 track reverbs plus the Send and the Master):
 //   - all eight lines are longer than a block, so every ring is read and written as whole blocks (memcpy) and the
 //     diffusers run as vector operations; only the matrix runs per sample (NEON: 4 samples × 8 lines transposed into
-//     two float32x4 per sample). Steady state ≈ 1.3 × the Distortion insert (instructions executed, NEON build);
+//     two float32x4 per sample). The coefficient ramps run only during edits and settling;
 //     libm (exp, cos, sqrt) only when Room, Time or Damping change.
 //   - sleep: once the input has been silent long enough for everything to have entered the network and the wet
 //     output has decayed below −120 dBFS, the reverb clears its rings (O(1)) and returns silence without running;
@@ -34,6 +36,7 @@
 #pragma once
 
 #include "base/Limits.h"
+#include "dsp/Ramps.h"
 #include "fx/EffectBase.h"
 #include "dsp/kernels/reverb_kernels.h"
 
@@ -100,12 +103,15 @@ private:
     dsp::reverb::Fdn8 fdn_;
     float dCur_[kLines]{}, dTgt_[kLines]{}, dStart_[kLines]{}, dMax_[kLines]{};
     float glide_ = 1.0f, glideStep_ = 1.0f;
-    float aTgt_[kLines]{}, bTgt_[kLines]{}, aCur_[kLines]{}, bCur_[kLines]{};
+    float decaySeconds_ = 0.0f, dampingHz_ = 0.0f;
+    float aTgt_[kLines]{}, bTgt_[kLines]{};
+    dsp::reverb::Fdn8::Filters blockEnd_{};
     bool coefMoving_ = false;
     dsp::reverb::BlockSine lfo_[kLines / 2];
     float mod_[kLines]{}, depth_ = 0.0f;
     // output
-    float inGain_ = 0.2f, outGain_ = 1.0f, earlyGain_ = 0.0f, width_ = 1.0f;
+    dsp::SmoothFloat inGain_, width_;
+    float outGain_ = 1.0f, earlyGain_ = 0.0f;
     // sleep
     int quiet_ = 0, quietNeeded_ = 0;
     bool sleeping_ = false;

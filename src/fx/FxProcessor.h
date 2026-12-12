@@ -15,8 +15,8 @@
 //                            crossfade (FX-043/046/047)
 //                    Master: dry copy → poll/swap → effect → bypass crossfade (a disabled Master swaps without
 //                            activating, FX-046/047)
-//                    The tempo is clamped to 1…999 BPM for the effect (FX-049); Send and Master see no triggers
-//                    (FX-050: triggerMask 0, offsets −1).
+//                    The tempo is clamped to 1…999 BPM (FX-049). Bus effects see no triggers (FX-050) unless
+//                    they explicitly request source-track hits, as DUCKER does.
 //   setDisabled(b)   FX-047 (FX mode, MIDI tracks): stop fade; re-enable = full re-activation (+ N_mute unmute on
 //   Send). idle()           Off (or disabled and settled) with no ramp: process() returns at once — the idle
 //   slot.
@@ -125,7 +125,7 @@ public:
     bool needsSilentInput(const ProcessContext& ctx) const noexcept
     {
         const auto* e = effect(cur_);
-        return kind_ == SlotKind::Insert && e != nullptr && e->needsSilentInput(ctx);
+        return e != nullptr && e->needsSilentInput(ctx);
     }
 
     SlotKind kind() const noexcept { return kind_; }
@@ -184,7 +184,7 @@ public:
 private:
     bool valid(int t) const noexcept { return t >= 0 && t < static_cast<int>(effects_.size()); }
     void swap() noexcept;
-    void run(float* l, float* r, const ProcessContext& ctx) noexcept;
+    void run(float* l, float* r, ProcessContext& ctx) noexcept;
     void updateIdle() noexcept;
     int quietWindowFrames(int type, const EffectBase* instance) const noexcept;
     void killStep() noexcept;

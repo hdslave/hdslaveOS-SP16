@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <numbers>
 
 
 namespace dsp::reverb
@@ -53,10 +54,15 @@ public:
         len_ = len < 2 ? 2 : len;
         buf_ = std::make_unique<float[]>(static_cast<std::size_t>(len_)); // rt-ok: prepare(), message thread
         w_ = 0;
-        fill_ = 0;
+        clear();
         return sizeof(float) * static_cast<std::size_t>(len_);
     }
-    void clear() noexcept { fill_ = 0; } // O(1)
+    void clear() noexcept
+    {
+        fill_ = 0;
+        cursor_ = w_;
+        span_ = len_;
+    } // O(1)
     int length() const noexcept { return len_; }
     int maxAge() const noexcept { return len_ - 1; }
 
@@ -72,11 +78,12 @@ public:
             }
             return;
         }
-        int i = w_ - age;
-        if (i < 0)
-            i += len_;
-        const int first = len_ - i < n ? len_ - i : n;
-        std::memcpy(out, buf_.get() + i, sizeof(float) * static_cast<std::size_t>(first));
+        const int i = idx(age);
+        const int first = cursor_ < age && span_ - i < n ? span_ - i : n;
+        if (first == kMaxN)
+            delay::copyBlock(out, buf_.get() + i);
+        else
+            std::memcpy(out, buf_.get() + i, sizeof(float) * static_cast<std::size_t>(first));
         if (first < n)
             std::memcpy(out + first, buf_.get(), sizeof(float) * static_cast<std::size_t>(n - first));
     }
@@ -108,6 +115,60 @@ public:
         if constexpr (Vec)
         {
             using namespace base::simd;
+            // For slow modulation the 64 taps usually stay consecutive. Check
+            // both ends of the affine index error before replacing gathers with
+            // adjacent loads. Below 32768, 1/64 covers rounding of the product,
+            // position and optional wrap. Keep the exact original weight math.
+            if (n == kMaxN && len_ <= 32768 && step > 0.5f && step < 1.5f)
+            {
+                const bool wrap = p0 < 0.0f;
+                const float start = wrap ? p0 + lenf : p0;
+                const int j = static_cast<int>(start);
+                const float f0 = start - static_cast<float>(j);
+                const float f1 = f0 + static_cast<float>(kMaxN - 1) * (step - 1.0f);
+                constexpr float guard = 1.0f / 64.0f;
+                const int age = w_ - j + (wrap ? len_ : 0);
+                const int at = idx(age);
+                const int available = (cursor_ < age ? span_ : len_) - at;
+                if (j >= 0 && j + kMaxN < len_ && available > kMaxN &&
+                    f0 > guard && f0 < 1.0f - guard && f1 > guard && f1 < 1.0f - guard)
+                {
+                    const F32x4 base = F32x4::splat(p0), stride = F32x4::splat(step);
+                    const F32x4 offset = F32x4::splat(wrap ? lenf : 0.0f);
+                    F32x4 t = F32x4::set(0.0f, 1.0f, 2.0f, 3.0f);
+                    for (int k = 0; k < kMaxN; k += 4)
+                    {
+                        const F32x4 pos = (base + t * stride) + offset;
+                        const F32x4 frac = pos - (t + F32x4::splat(static_cast<float>(j)));
+                        const F32x4 a = F32x4::load(b + at + k), c = F32x4::load(b + at + k + 1);
+                        (a + (c - a) * frac).store(out + k);
+                        t = t + F32x4::splat(4.0f);
+                    }
+                    return;
+                }
+                // A faster glide can skip or repeat a tap. If neither clock
+                // wraps, one integer offset still maps the entire block.
+                const float last = (p0 + static_cast<float>(kMaxN - 1) * step) + (wrap ? lenf : 0.0f);
+                const int stop = static_cast<int>(last) + 1;
+                if (j >= 0 && stop < len_ && stop - j < available)
+                {
+                    const F32x4 base = F32x4::splat(p0), stride = F32x4::splat(step);
+                    const F32x4 offset = F32x4::splat(wrap ? lenf : 0.0f);
+                    const I32x4 shift = I32x4::splat(at - j);
+                    F32x4 t = F32x4::set(0.0f, 1.0f, 2.0f, 3.0f);
+                    for (int k = 0; k < kMaxN; k += 4)
+                    {
+                        const F32x4 pos = (base + t * stride) + offset;
+                        const auto logical = truncToInt(pos);
+                        const F32x4 frac = pos - toFloat(logical);
+                        F32x4 x0, x1;
+                        loadPairs(b, logical + shift, x0, x1);
+                        (x0 + (x1 - x0) * frac).store(out + k);
+                        t = t + F32x4::splat(4.0f);
+                    }
+                    return;
+                }
+            }
             const F32x4 vp0 = F32x4::splat(p0), vstep = F32x4::splat(step), vlen = F32x4::splat(lenf),
                         zero = F32x4::zero(), four = F32x4::splat(4.0f);
             const I32x4 ilen = I32x4::splat(len_), one = I32x4::splat(1), izero = I32x4::splat(0);
@@ -115,13 +176,32 @@ public:
             for (int k = 0; k < body; k += 4)
             {
                 F32x4 p = vp0 + kv * vstep;
-                p = select(lessThan(p, zero), p + vlen, p);
-                p = select(greaterEqual(p, vlen), zero, p);
-                const I32x4 j = truncToInt(p);
-                const F32x4 fr = p - toFloat(j);
-                I32x4 jn = j + one;
-                jn = select(equal(jn, ilen), izero, jn);
-                const F32x4 x0 = gather(b, j), x1 = gather(b, jn);
+                // Test finite positions by their bits to avoid scalar lane comparisons on ARMv7.
+                // Negation leaves both zeros at tap 0. The wrapped position is nonnegative.
+                p = select(greaterThan(bitsOf(zero - p), izero), p + vlen, p);
+                p = select(greaterEqual(bitsOf(p), bitsOf(vlen)), zero, p);
+                const I32x4 logical = truncToInt(p);
+                const F32x4 fr = p - toFloat(logical);
+                I32x4 j = logical;
+                auto atEnd = equal(j + one, ilen);
+                if (cursor_ != w_ || span_ != len_)
+                {
+                    // Choose the slot from its age. Keep the original floating-point
+                    // clock for the interpolation weights even across either wrap.
+                    const auto age = I32x4::splat(w_) - logical;
+                    const auto raw = I32x4::splat(cursor_) - (age + select(greaterThan(age, izero), izero, ilen));
+                    j = raw + select(greaterThan(izero, raw), I32x4::splat(span_), izero);
+                    atEnd = equal(raw + one, izero);
+                }
+                const I32x4 jn = j + one;
+                F32x4 x0, x1;
+                if (! any(atEnd))
+                    loadPairs(b, j, x0, x1);
+                else
+                {
+                    x0 = gather(b, j);
+                    x1 = gather(b, select(atEnd, izero, jn));
+                }
                 (x0 + (x1 - x0) * fr).store(out + k);
                 kv = kv + four;
             }
@@ -135,16 +215,44 @@ public:
                 p = 0.0f;
             const int j = static_cast<int>(p);
             const float fr = p - static_cast<float>(j);
-            const int jn = j + 1 == len_ ? 0 : j + 1;
-            out[k] = b[j] + (b[jn] - b[j]) * fr;
+            const int age = w_ > j ? w_ - j : w_ - j + len_;
+            const int at = idx(age);
+            const int next = cursor_ == age - 1 ? 0 : at + 1;
+            out[k] = b[at] + (b[next] - b[at]) * fr;
         }
     }
-    void write(const float* in, int n) noexcept
+    // A bounded glide permits an early wrap. A span S covers age D
+    // plus at most S * speed additional frames before the reader crosses
+    // the seam. Keep two neighbours and a margin for float rounding.
+    static int retention(float age, float speed) noexcept
     {
-        const int first = len_ - w_ < n ? len_ - w_ : n;
-        std::memcpy(buf_.get() + w_, in, sizeof(float) * static_cast<std::size_t>(first));
+        return static_cast<int>(age * (1.0f / (1.0f - speed))) + 4;
+    }
+
+    // keep = 0 preserves the full ring for arbitrary jumps. Otherwise
+    // each subsequent tap must respect the bound used for retention().
+    // w_ keeps the original interpolation clock. cursor_ is the next
+    // physical slot and span_ the wrap point of the previous cycle.
+    void write(const float* in, int n, int keep = 0) noexcept
+    {
+        const int first = len_ - cursor_ < n ? len_ - cursor_ : n;
+        if (first == kMaxN)
+            delay::copyBlock(buf_.get() + cursor_, in);
+        else
+            std::memcpy(buf_.get() + cursor_, in, sizeof(float) * static_cast<std::size_t>(first));
         if (first < n)
             std::memcpy(buf_.get(), in + first, sizeof(float) * static_cast<std::size_t>(n - first));
+        cursor_ += n;
+        if (cursor_ >= len_)
+        {
+            cursor_ -= len_;
+            span_ = len_;
+        }
+        else if (keep && cursor_ >= keep)
+        {
+            span_ = cursor_;
+            cursor_ = 0;
+        }
         w_ += n;
         if (w_ >= len_)
             w_ -= len_;
@@ -152,14 +260,26 @@ public:
     }
 
 private:
-    // physical index of `age` measured from the write index at the block start (age may reach age + n − 1 via k)
+    static APP_ALWAYS_INLINE void loadPairs(const float* b, base::simd::I32x4 j, base::simd::F32x4& x0,
+                                            base::simd::F32x4& x1) noexcept
+    {
+#if APP_SIMD_NEON
+        const auto ab = vcombine_f32(vld1_f32(b + j.lane(0)), vld1_f32(b + j.lane(1)));
+        const auto cd = vcombine_f32(vld1_f32(b + j.lane(2)), vld1_f32(b + j.lane(3)));
+        const auto taps = vuzpq_f32(ab, cd);
+        x0 = base::simd::F32x4{taps.val[0]};
+        x1 = base::simd::F32x4{taps.val[1]};
+#else
+        x0 = gather(b, j);
+        x1 = gather(b, j + base::simd::I32x4::splat(1));
+#endif
+    }
     int idx(int age) const noexcept
     {
-        int i = w_ - age;
-        while (i < 0)
-            i += len_;
-        return i;
+        const int i = cursor_ - age;
+        return i < 0 ? i + span_ : i;
     }
+    int cursor_ = 0, span_ = 2;
     std::unique_ptr<float[]> buf_;
     int len_ = 2, w_ = 0, fill_ = 0;
 };
@@ -173,39 +293,74 @@ public:
     {
         m_ = delaySamples < kMaxN + 1 ? kMaxN + 1 : delaySamples;
         g_ = g;
-        return ring_.prepare(m_ + 1);
+        // Every sample is read once, exactly when its slot can be reused.
+        // Keep one fixed delay per diffuser and replace the expired samples in place.
+        buf_ = std::make_unique<float[]>(static_cast<std::size_t>(m_)); // rt-ok: prepare, message thread
+        clear();
+        return sizeof(float) * static_cast<std::size_t>(m_);
     }
-    void clear() noexcept { ring_.clear(); }
+    void clear() noexcept { pos_ = 0; full_ = false; }
     int delay() const noexcept { return m_; }
-    template <bool Vec> void process(float* x, int n) noexcept // in place
+    template <bool Vec> void process(float* x, int n) noexcept
     {
         APP_FX_NOFUSE
-        alignas(16) float z[kMaxN], v[kMaxN];
-        ring_.readInt(m_, z, n);
         const float g = g_;
-        int k = 0;
         if constexpr (Vec)
-            for (; k + 4 <= n; k += 4)
+        {
+            if (full_ && n == kMaxN && pos_ + kMaxN <= m_)
             {
                 using base::simd::F32x4;
-                const F32x4 zz = F32x4::load(z + k);
-                const F32x4 vv = F32x4::load(x + k) + zz * g;
-                vv.store(v + k);
-                (zz - vv * g).store(x + k);
+                float* slot = buf_.get() + pos_;
+                for (int k = 0; k < kMaxN; k += 4)
+                {
+                    const auto z = F32x4::load(slot + k);
+                    const auto v = F32x4::load(x + k) + z * g;
+                    v.store(slot + k);
+                    (z - v * g).store(x + k);
+                }
+                pos_ = pos_ + kMaxN == m_ ? 0 : pos_ + kMaxN;
+                return;
             }
-        for (; k < n; ++k)
-        {
-            const float vv = x[k] + z[k] * g;
-            v[k] = vv;
-            x[k] = z[k] - vv * g;
         }
-        ring_.write(v, n);
+        while (n > 0)
+        {
+            const int count = n < m_ - pos_ ? n : m_ - pos_;
+            float* slot = buf_.get() + pos_;
+            int k = 0;
+            if constexpr (Vec)
+            {
+                using base::simd::F32x4;
+                for (; k + 4 <= count; k += 4)
+                {
+                    const auto z = full_ ? F32x4::load(slot + k) : F32x4::zero();
+                    const auto v = F32x4::load(x + k) + z * g;
+                    v.store(slot + k);
+                    (z - v * g).store(x + k);
+                }
+            }
+            for (; k < count; ++k)
+            {
+                const float z = full_ ? slot[k] : 0.0f;
+                const float v = x[k] + z * g;
+                slot[k] = v;
+                x[k] = z - v * g;
+            }
+            x += count;
+            n -= count;
+            pos_ += count;
+            if (pos_ == m_)
+            {
+                pos_ = 0;
+                full_ = true;
+            }
+        }
     }
 
 private:
-    Ring ring_;
-    int m_ = kMaxN + 1;
+    std::unique_ptr<float[]> buf_;
+    int m_ = kMaxN + 1, pos_ = 0;
     float g_ = 0.0f;
+    bool full_ = false;
 };
 
 // ------------------------------------------------------------------------------------------------ Fdn8
@@ -214,6 +369,12 @@ class Fdn8
 {
 public:
     static constexpr int kLines = 8;
+    static constexpr float kRoomGains[4] = {0.0f, 1.0f, -1.0f, 1.0f};
+    static constexpr float kRoomGlide = 0.03f;
+    struct Filters
+    {
+        alignas(16) float a[kLines], b[kLines];
+    };
 
     // maxDelay[i]: the longest delay line i may glide to (samples, >= kMaxN + 2).
     std::size_t prepare(const float (&maxDelay)[kLines])
@@ -249,28 +410,48 @@ public:
 
     // One block. delay0/delay1: each line's delay (samples) at the block start and at its end (equal integers: the
     // plain copy path). inL/inR: the network input; outL/outR: its output (may alias neither input).
-    template <bool Vec>
+    // The room specialization uses fixed input gains and bounded modulation.
+    // An optional filter endpoint interpolates the feedback coefficients across this block.
+    template <bool Vec, bool room = false>
     void process(const float* inL, const float* inR, float* outL, float* outR, const float (&delay0)[kLines],
-                 const float (&delay1)[kLines], int n) noexcept
+                 const float (&delay1)[kLines], int n, const Filters* end = nullptr) noexcept
     {
         APP_FX_NOFUSE
-        alignas(16) float y[kLines][kMaxN];
-        alignas(16) float v[kLines][kMaxN];
+        // The matrix reads all eight lanes of a tile before it writes any output.
+        // Reuse that tile for feedback, saving 2 KiB of stack and cache footprint.
+        alignas(32) float v[kLines][kMaxN];
         for (int i = 0; i < kLines; ++i)
         {
             const float d0 = delay0[i], d1 = delay1[i];
             const int di = static_cast<int>(d0);
             if (d0 == d1 && static_cast<float>(di) == d0)
-                ring_[i].readInt(di, y[i], n);
+                ring_[i].readInt(di, v[i], n);
             else
-                ring_[i].template readLerp<Vec>(d0, (d1 - d0) / static_cast<float>(n), y[i], n);
+                ring_[i].template readLerp<Vec>(d0, (d1 - d0) / static_cast<float>(n), v[i], n);
+        }
+        Filters step;
+        if (end && n > 0)
+        {
+            const float inv = 1.0f / static_cast<float>(n);
+            for (int i = 0; i < kLines; ++i)
+            {
+                step.a[i] = (end->a[i] - a_[i]) * inv;
+                step.b[i] = (end->b[i] - b_[i]) * inv;
+            }
         }
         int k = 0;
         if constexpr (Vec)
-            k = matrixVector(y, v, inL, inR, n);
-        matrixScalar(y, v, inL, inR, k, n);
+            k = matrixVector<room>(v, inL, inR, n, end ? &step : nullptr);
+        matrixScalar<room>(v, inL, inR, k, n, end ? &step : nullptr);
+        if (end)
+            for (int i = 0; i < kLines; ++i)
+                setFilter(i, end->a[i], end->b[i]);
         for (int i = 0; i < kLines; ++i)
-            ring_[i].write(v[i], n);
+        {
+            // Maximum sine slope is 2π × 1.07 Hz × 0.25 ms < 0.002.
+            const int keep = room ? Ring::retention(delay1[i], kRoomGlide + 0.002f) : 0;
+            ring_[i].write(v[i], n, keep);
+        }
         // outputs: left = v0 + v4 = 2·Σ s_lo, right = v0 − v4 = 2·Σ s_hi (lines 0 and 4 take no input)
         int j = 0;
         if constexpr (Vec)
@@ -289,22 +470,39 @@ public:
     }
 
 private:
-    static base::simd::F32x4 h4(base::simd::F32x4 x, base::simd::F32x4 sA, base::simd::F32x4 sB) noexcept
+    // After the filter recurrences, run each butterfly on four
+    // consecutive samples. The line order matches the scalar transform.
+    template <bool room> static void mixLines(base::simd::F32x4 (&x)[4], const float* gains, const float* input) noexcept
     {
-        using namespace base::simd;
-        const F32x4 t = x * sA + swapPairs(x);
-        return t * sB + swapHalves(t);
+        const auto t0 = x[0] + x[1], t1 = x[0] - x[1];
+        const auto t2 = x[2] + x[3], t3 = x[2] - x[3];
+        const auto in = base::simd::F32x4::load(input);
+        if constexpr (room)
+        {
+            // Both halves use [0, 1, -1, 1]. Preserve the sign of a zero
+            // in the unused input term as in the scalar matrix.
+            static_assert(kRoomGains[0] == 0 && kRoomGains[1] == 1 && kRoomGains[2] == -1 && kRoomGains[3] == 1);
+            x[0] = (t0 + t2) + in * 0.0f;
+            x[1] = (t1 + t3) + in;
+            x[2] = (t0 - t2) - in;
+            x[3] = (t1 - t3) + in;
+        }
+        else
+        {
+            x[0] = (t0 + t2) + in * gains[0];
+            x[1] = (t1 + t3) + in * gains[1];
+            x[2] = (t0 - t2) + in * gains[2];
+            x[3] = (t1 - t3) + in * gains[3];
+        }
     }
     // Four samples at a time, the four lines of each half in one vector; returns the samples done (matrixScalar
     // finishes the tail and keeps the state). The same operations as matrixScalar, lane for lane.
-    int matrixVector(const float (&y)[kLines][kMaxN], float (&v)[kLines][kMaxN], const float* inL, const float* inR,
-                     int n) noexcept
+    template <bool room> int matrixVector(float (&v)[kLines][kMaxN], const float* inL, const float* inR,
+                     int n, const Filters* step) noexcept
     {
         APP_FX_NOFUSE
         using namespace base::simd;
-        const F32x4 sA = F32x4::set(1.0f, -1.0f, 1.0f, -1.0f), sB = F32x4::set(1.0f, 1.0f, -1.0f, -1.0f);
-        const F32x4 aLo = F32x4::load(a_), aHi = F32x4::load(a_ + 4), bLo = F32x4::load(b_), bHi = F32x4::load(b_ + 4);
-        const F32x4 cLo = F32x4::load(c_), cHi = F32x4::load(c_ + 4);
+        F32x4 aLo = F32x4::load(a_), aHi = F32x4::load(a_ + 4), bLo = F32x4::load(b_), bHi = F32x4::load(b_ + 4);
         F32x4 sLo = F32x4::load(st_), sHi = F32x4::load(st_ + 4);
         int k = 0;
         for (; k + 4 <= n; k += 4)
@@ -312,8 +510,8 @@ private:
             F32x4 lo[4], hi[4];
             for (int i = 0; i < 4; ++i)
             {
-                lo[i] = F32x4::load(y[i] + k);
-                hi[i] = F32x4::load(y[i + 4] + k);
+                lo[i] = F32x4::load(v[i] + k);
+                hi[i] = F32x4::load(v[i + 4] + k);
             }
             transpose4(lo[0], lo[1], lo[2], lo[3]); // lo[j] = lines 0–3 at sample k + j
             transpose4(hi[0], hi[1], hi[2], hi[3]);
@@ -321,13 +519,20 @@ private:
             {
                 sLo = sLo * aLo + lo[j] * bLo;
                 sHi = sHi * aHi + hi[j] * bHi;
-                const F32x4 uLo = h4(sLo + sHi, sA, sB);
-                const F32x4 uHi = h4(sLo - sHi, sA, sB);
-                lo[j] = uLo + cLo * inL[k + j];
-                hi[j] = uHi + cHi * inR[k + j];
+                if (step)
+                {
+                    aLo = aLo + F32x4::load(step->a);
+                    aHi = aHi + F32x4::load(step->a + 4);
+                    bLo = bLo + F32x4::load(step->b);
+                    bHi = bHi + F32x4::load(step->b + 4);
+                }
+                lo[j] = sLo + sHi;
+                hi[j] = sLo - sHi;
             }
-            transpose4(lo[0], lo[1], lo[2], lo[3]); // back to lines × samples
+            transpose4(lo[0], lo[1], lo[2], lo[3]);
             transpose4(hi[0], hi[1], hi[2], hi[3]);
+            mixLines<room>(lo, c_, inL + k);
+            mixLines<room>(hi, c_ + 4, inR + k);
             for (int i = 0; i < 4; ++i)
             {
                 lo[i].store(v[i] + k);
@@ -336,10 +541,17 @@ private:
         }
         sLo.store(st_);
         sHi.store(st_ + 4);
+        if (step && k < n) // continue from the same coefficients in the scalar remainder
+        {
+            aLo.store(a_);
+            aHi.store(a_ + 4);
+            bLo.store(b_);
+            bHi.store(b_ + 4);
+        }
         return k;
     }
-    void matrixScalar(const float (&y)[kLines][kMaxN], float (&v)[kLines][kMaxN], const float* inL, const float* inR,
-                      int k0, int n) noexcept
+    template <bool room> void matrixScalar(float (&v)[kLines][kMaxN], const float* inL, const float* inR,
+                      int k0, int n, const Filters* step) noexcept
     {
         APP_FX_NOFUSE
         float lo[4], hi[4];
@@ -353,18 +565,25 @@ private:
             float p[4], m[4], uLo[4], uHi[4];
             for (int i = 0; i < 4; ++i)
             {
-                lo[i] = lo[i] * a_[i] + y[i][k] * b_[i];
-                hi[i] = hi[i] * a_[i + 4] + y[i + 4][k] * b_[i + 4];
+                lo[i] = lo[i] * a_[i] + v[i][k] * b_[i];
+                hi[i] = hi[i] * a_[i + 4] + v[i + 4][k] * b_[i + 4];
                 p[i] = lo[i] + hi[i];
                 m[i] = lo[i] - hi[i];
             }
+            if (step)
+                for (int i = 0; i < kLines; ++i)
+                {
+                    a_[i] += step->a[i];
+                    b_[i] += step->b[i];
+                }
             h4(p, uLo);
             h4(m, uHi);
             const float xl = inL[k], xr = inR[k];
             for (int i = 0; i < 4; ++i)
             {
-                v[i][k] = uLo[i] + c_[i] * xl;
-                v[i + 4][k] = uHi[i] + c_[i + 4] * xr;
+                const auto* gains = room ? kRoomGains : c_;
+                v[i][k] = uLo[i] + gains[i] * xl;
+                v[i + 4][k] = uHi[i] + gains[room ? i : i + 4] * xr;
             }
         }
         for (int i = 0; i < 4; ++i)
@@ -401,8 +620,9 @@ private:
 // near 1 and darken everything far below fd.
 inline void absorbent(double delaySamples, double fs, double t60, double fd, double ratio, float& a, float& b) noexcept
 {
-    const double g = std::pow(10.0, -3.0 * delaySamples / (fs * t60));
-    const double q = std::pow(g, 2.0 * (ratio - 1.0));
+    // Live edits update eight lines together. The usual damping ratio of three makes q exactly g⁴.
+    const double g = std::exp((-3.0 * std::numbers::ln10) * delaySamples / (fs * t60));
+    const double q = ratio == 3.0 ? (g * g) * (g * g) : std::pow(g, 2.0 * (ratio - 1.0));
     const double c = std::cos(2.0 * delay::kPi * fd / fs);
     double pole = 0.0;
     if (q < 1.0)

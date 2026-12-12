@@ -26,7 +26,7 @@
 // bit-equal on normal inputs (tests/unit/fx/test_filter_simd.cpp). NEON flushes denormals; so does the app (FTZ, FX-055).
 #pragma once
 
-#include "base/simd/F32x2.h"
+#include "base/simd/StereoPair.h"
 #include "dsp/Numerics.h"
 #include "dsp/Vec.h"
 
@@ -452,12 +452,9 @@ inline void iirRunVector(Iir& f, bool qPositive, float* l, float* r, int n) noex
     const Coefs k = f.c;
     detail::Lanes s;
     s.load(f);
-    for (int j = 0; j < n; ++j)
-    {
-        const auto o = s.step(k, base::simd::F32x2::set(l[j], r[j]));
-        l[j] = o.lo();
-        r[j] = o.hi();
-    }
+    base::simd::processStereoPairs(l, r, n, [&](base::simd::F32x2 in) noexcept {
+        return s.step(k, in);
+    });
     s.store(f);
 }
 
@@ -473,12 +470,9 @@ inline void iirRun2Vector(Iir& f1, Iir& f2, bool qPositive, float* l, float* r, 
     detail::Lanes s1, s2;
     s1.load(f1);
     s2.load(f2);
-    for (int j = 0; j < n; ++j)
-    {
-        const auto o = s2.step(k2, s1.step(k1, base::simd::F32x2::set(l[j], r[j])));
-        l[j] = o.lo();
-        r[j] = o.hi();
-    }
+    base::simd::processStereoPairs(l, r, n, [&](base::simd::F32x2 in) noexcept {
+        return s2.step(k2, s1.step(k1, in));
+    });
     s1.store(f1);
     s2.store(f2);
 }

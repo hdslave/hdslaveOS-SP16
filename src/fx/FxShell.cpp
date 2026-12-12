@@ -72,6 +72,27 @@ namespace
 {
 constexpr float kFadeMs = 3.3333333f; // K_FADE_MS
 
+// Keep one compact loop for both channels. Each dry/wet pair has
+// constant gains, so even and odd frames can stay in separate lanes.
+APP_NOINLINE void mixBlock(float* APP_RESTRICT dst, const float* APP_RESTRICT wet, float d, float w) noexcept
+{
+    APP_FX_NOFUSE
+#if APP_SIMD_NEON
+    static_assert(base::kBlockFrames % 8 == 0);
+    const auto dryGain = vdupq_n_f32(d), wetGain = vdupq_n_f32(w);
+    for (int k = 0; k < base::kBlockFrames; k += 8)
+    {
+        const auto a = vld2q_f32(dst + k), b = vld2q_f32(wet + k);
+        float32x4x2_t y;
+        for (int i = 0; i < 2; ++i)
+            y.val[i] = vaddq_f32(vmulq_f32(a.val[i], dryGain), vmulq_f32(b.val[i], wetGain));
+        vst2q_f32(dst + k, y);
+    }
+#else
+    dsp::vec::mix(dst, wet, d, w, base::kBlockFrames);
+#endif
+}
+
 void fillConst(float* g, float v, int n) noexcept
 {
     for (int i = 0; i < n; ++i)
@@ -198,6 +219,11 @@ void FxShell::Gate::mix(float* l, float* r, float* cl, float* cr, int n) noexcep
             }
             dsp::vec::copy(l, cl, n);
             dsp::vec::copy(r, cr, n);
+        }
+        else if (n == base::kBlockFrames)
+        {
+            mixBlock(l, cl, d, w);
+            mixBlock(r, cr, d, w);
         }
         else
         {
@@ -466,9 +492,11 @@ void FxShell::post(float* cl, float* cr, int n) noexcept // 0x106c88
     }
     if (! hpfCur_ && gateA_.settledClosed() && gateB_.settledClosed())
         return;
-    gateA_.apply(cl, cr, n);
+    if (! gateA_.settledOpen())
+        gateA_.apply(cl, cr, n);
     hpf_.process(cl, cr, n);
-    gateB_.apply(cl, cr, n);
+    if (! gateB_.settledOpen())
+        gateB_.apply(cl, cr, n);
 }
 
 bool FxShell::process(float* left, float* right, const ProcessContext& ctx) noexcept // slot 18 (0x106de4)
@@ -502,12 +530,33 @@ bool FxShell::process(float* left, float* right, const ProcessContext& ctx) noex
             n = c;
         }
     }
+    // A settled, wet-only block has no use for a dry copy. EffectDefined can
+    // change its mix during process(), and partial blocks need the untouched edges.
+    if (law_ && n == base::kBlockFrames && ! gate_.trans && gate_.cur == 1 &&
+        dry_ == 0.0f && wet_ == 1.0f && ! gate_.dry.ramping() && ! gate_.wet.ramping() &&
+        gate_.dry.current() == 0.0f && gate_.wet.current() == 1.0f)
+    {
+        if (gate_.in.ramping() || gate_.in.current() != 1.0f)
+            gate_.in.apply(left, right, n);
+        effect_->process(left, right, ctx);
+        post(left, right, n);
+        gate_.c0 = dry_;
+        gate_.c4 = wet_;
+        return true;
+    }
     dsp::vec::copy(cl_, left, base::kBlockFrames);
     dsp::vec::copy(cr_, right, base::kBlockFrames);
-    gate_.in.apply(cl_ + i0, cr_ + i0, n); // input fade 0x1074c4 (a no-op at gain 1 in mode 0)
+    if (gate_.in.ramping() || gate_.in.current() != 1.0f)
+        gate_.in.apply(cl_ + i0, cr_ + i0, n);
     effect_->process(cl_, cr_, ctx);       // slot 25: 64 frames, wet only
     if (law_ == nullptr)
+    {
         updateMix(); // EffectDefined: the reference copies the effect's dry/wet every block
+        // At 100% wet the dry signal during activation and stop belongs to the slot fade.
+        // Live MIX edits can still have dry samples in flight after the knob reaches 100%.
+        const bool usesDry = dry_ != 0.0f || (! gate_.trans && gate_.dry.current() != 0.0f);
+        effect_->alignDryForMix(left, right, gate_.tgt == 1, usesDry);
+    }
     post(cl_ + i0, cr_ + i0, n);
     gate_.c0 = dry_;
     gate_.c4 = wet_;

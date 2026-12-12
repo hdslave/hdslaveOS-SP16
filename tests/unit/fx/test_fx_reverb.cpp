@@ -10,7 +10,8 @@
 #include "fx/effects/Reverb.h"
 
 #include <catch_amalgamated.hpp>
-#include <catch_amalgamated.hpp>
+
+#include <algorithm>
 
 #include <cmath>
 #include <complex>
@@ -535,5 +536,199 @@ TEST_CASE("fx.reverb: memory per instance", "[fx][reverb][memory]")
         std::printf("fx.reverb: %.0f Hz: %zu bytes per instance, 34 slots %.2f MiB\n", fs, r.bytes(),
                     34.0 * static_cast<double>(r.bytes()) / 1048576.0);
         CHECK(r.bytes() < (fs <= 48000.0 ? 140000u : 280000u));
+    }
+}
+
+TEST_CASE("fx.reverb: shortening pre-delay cannot put a pending hit to sleep", "[fx][reverb][behaviour]")
+{
+    for (double fs : {44100.0, 48000.0, 96000.0})
+    {
+        CAPTURE(fs);
+        const float k[6] = {1.0f, 0.0f, 0.3f, 0.0f, 0.0f, 1.0f};
+        auto e = make(fs, k);
+        const auto ctx = fxtest::context(fs);
+        int first = -1;
+        for (int frame = 0; frame < static_cast<int>(0.1 * fs); frame += N)
+        {
+            alignas(16) float l[N]{}, r[N]{};
+            if (frame == 0)
+                l[0] = 1.0f;
+            else if (frame == N)
+                e->setParam(0, 0.0f);
+            e->process(l, r, ctx);
+            for (int i = 0; i < N && first < 0; ++i)
+                if (std::fabs(l[i]) > 0.001f)
+                    first = frame + i;
+        }
+        // The 100 ms pre-delay shrinks at 0.15 sample per frame starting in block 2.
+        CHECK(std::fabs(first - (0.1 * fs + 0.15 * N) / 1.15) < 2.0);
+        CHECK_FALSE(e->sleeping());
+    }
+}
+
+TEST_CASE("fx.reverb: Spread glides the side signal without moving the centre", "[fx][reverb][behaviour]")
+{
+    for (double fs : {44100.0, 48000.0, 96000.0})
+    {
+        const float k[] = {0.0f, 0.6f, 0.28f, 0.4f, 0.0f, 1.0f};
+        auto steady = make(fs, k), moving = make(fs, k);
+        const auto l = noise(128 * N, 57), r = noise(128 * N, 59);
+        run(*steady, l, r);
+        run(*moving, l, r);
+        for (float target : {1.0f, 0.0f})
+        {
+            moving->setParam(4, target);
+            const std::vector<float> silence(8 * N);
+            const auto a = run(*steady, silence, silence), b = run(*moving, silence, silence);
+            const auto length = static_cast<std::size_t>(static_cast<float>(fs) * 0.0033333332f);
+            float midError = 0.0f, sideError = 0.0f, peak = 0.0f;
+            for (std::size_t i = 0; i < silence.size(); ++i)
+            {
+                const float t = static_cast<float>(std::min(i, length)) / static_cast<float>(length);
+                const float width = target > 0.0f ? 1.0f + t : 2.0f - t;
+                const float side = a.l[i] - a.r[i];
+                peak = std::max(peak, std::fabs(side));
+                midError = std::max(midError, std::fabs((a.l[i] + a.r[i]) - (b.l[i] + b.r[i])));
+                sideError = std::max(sideError, std::fabs(width * side - (b.l[i] - b.r[i])));
+            }
+            REQUIRE(peak > 0.01f);
+            CHECK(midError < 1e-6f);
+            CHECK(sideError < 2e-5f);
+        }
+    }
+}
+
+TEST_CASE("fx.reverb: a live Time edit keeps the input gain continuous at the first reflection", "[fx][reverb]")
+{
+    const float k[] = {0.0f, 0.6f, 0.28f, 0.4f, 0.0f, 1.0f};
+    auto steady = make(44100.0, k), moving = make(44100.0, k);
+    moving->setParam(2, 1.0f);
+    const auto hit = impulse(N, 0), silent = impulse(N, N);
+    const auto a = run(*steady, hit, silent), b = run(*moving, hit, silent);
+    REQUIRE(std::fabs(a.l[4]) > 0.001f);
+    CHECK(a.l == b.l);
+    moving->reset(); // a reset takes the new gain immediately
+    const auto c = run(*moving, hit, silent);
+    CHECK(c.l[4] == Catch::Approx(a.l[4] * 0.5f));
+}
+
+TEST_CASE("fx.reverb: Time and Damping edits glide on a ringing tail", "[fx][reverb][behaviour]")
+{
+    for (int knob : {2, 3})
+    {
+        const float k[] = {0.0f, 0.6f, 0.28f, 0.1f, 0.0f, 1.0f};
+        auto steady = make(44100.0, k), moving = make(44100.0, k);
+        const auto l = noise(128 * N, 13), r = noise(128 * N, 37);
+        run(*steady, l, r);
+        run(*moving, l, r);
+        moving->setParam(knob, 1.0f);
+        const std::vector<float> silence(N);
+        const auto a = run(*steady, silence, silence), b = run(*moving, silence, silence);
+        CHECK(a.l.front() == b.l.front());
+        CHECK(a.r.front() == b.r.front());
+        CHECK(a.l != b.l); // the transition starts within this block
+    }
+}
+
+TEST_CASE("fx.reverb: contiguous and wrapped modulated taps match individual reads", "[fx][reverb]")
+{
+    dsp::reverb::Ring ring;
+    ring.prepare(997);
+    float in[N], a[N], b[N];
+    for (int block = 0; block < 90; ++block)
+    {
+        if (block == 47)
+            ring.clear();
+        for (int i = 0; i < N; ++i)
+            in[i] = static_cast<float>((block * N + i) % 313 - 156) / 157.0f;
+        ring.write(in, N);
+        for (float age : {130.0f, 131.25f, 255.99998f, 749.0001f, 812.5f})
+            for (float delta : {-0.025f, -0.0008f, 0.0f, 0.001f, 0.03f})
+            {
+                ring.readLerp<false>(age, delta, a, N);
+                ring.readLerp<true>(age, delta, b, N);
+                REQUIRE(std::memcmp(a, b, sizeof a) == 0);
+            }
+    }
+}
+
+TEST_CASE("fx.reverb: in-place diffuser preserves full delay through wraps and clears", "[fx][reverb]")
+{
+    dsp::reverb::AllPass ap;
+    constexpr int delay = 79;
+    constexpr float g = 0.625f;
+    ap.prepare(delay, g);
+    float history[delay]{};
+    int cursor = 0;
+    for (int block = 0; block < 85; ++block)
+    {
+        if (block == 18 || block == 59)
+        {
+            ap.clear();
+            std::fill_n(history, delay, 0.0f);
+        }
+        float x[N], expected[N];
+        const int n = block % 3 == 0 ? 37 : N;
+        for (int i = 0; i < n; ++i)
+        {
+            x[i] = static_cast<float>((block * N + i) % 71 - 35) / 36.0f;
+            const float z = history[cursor];
+            history[cursor] = x[i] + g * z;
+            expected[i] = z - g * history[cursor];
+            cursor = (cursor + 1) % delay;
+        }
+        ap.process<true>(x, n);
+        REQUIRE(std::memcmp(x, expected, static_cast<std::size_t>(n) * sizeof(float)) == 0);
+    }
+}
+
+TEST_CASE("fx.reverb: shorter write spans preserve both tap clocks during glides", "[fx][reverb]")
+{
+    using dsp::reverb::Ring;
+    // The control keeps the full allocation in use. Start and stop near
+    // both seams, reverse before settling and clear at unrelated positions.
+    for (bool pre : {false, true})
+    {
+        const float limit = pre ? 0.15f : 0.032f;
+        constexpr int len = 2399;
+        Ring compact, control;
+        compact.prepare(len);
+        control.prepare(len);
+        float age = 127.0f;
+        for (int block = 0; block < 3200; ++block)
+        {
+            if (block == 139 || block == 1798)
+            {
+                compact.clear();
+                control.clear();
+                age = block == 139 ? 75.0f : 2110.0f;
+            }
+            const float target = block % 2317 < 1174 ? 2395.0f : 70.0f;
+            const float next = age + std::clamp(target - age, -limit * N, limit * N);
+            const float delta = (next - age) / N;
+            float in[N], a[N], b[N];
+            for (int k = 0; k < N; ++k)
+                in[k] = static_cast<float>((block * N + k) % 4093 - 2046) / 2048.0f;
+            auto write = [&] {
+                compact.write(in, N, Ring::retention(pre ? age : next, limit));
+                control.write(in, N);
+            };
+            if (pre)
+                write();
+            if (age == next)
+            {
+                compact.readInt(static_cast<int>(age), a, N);
+                control.readInt(static_cast<int>(age), b, N);
+            }
+            else
+            {
+                compact.readLerp<true>(age, delta, a, N);
+                control.readLerp<false>(age, delta, b, N);
+            }
+            REQUIRE(std::memcmp(a, b, sizeof a) == 0);
+            if (! pre)
+                write();
+            age = next;
+        }
     }
 }

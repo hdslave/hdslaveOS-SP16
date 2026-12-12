@@ -338,3 +338,20 @@ TEST_CASE("fx.dsp: interpolation and the table oscillator", "[fx][dsp][osc]")
     o.advance(64 * 375); // 0.5 s at 1 Hz
     CHECK(std::min(o.phase(), 1.0 - o.phase()) < 1e-5);
 }
+
+TEST_CASE("fx.dsp: stereo high-pass preserves unaligned tails and state across block splits", "[fx][dsp][simd]")
+{
+    Hpf1 h;
+    h.prepare(48000.0);
+    h.setCutoff(370.0f);
+    auto reference = h;
+    for (int n = 0; n <= 64; ++n)
+    {
+        auto l = noise(66, 3), r = noise(66, 5);
+        auto a = l, b = r;
+        h.process(l.data() + 1, r.data() + 2, n);
+        reference.processScalar(a.data() + 1, b.data() + 2, n);
+        CHECK(sameBits(l.data(), a.data(), 67));
+        CHECK(sameBits(r.data(), b.data(), 67));
+    }
+}

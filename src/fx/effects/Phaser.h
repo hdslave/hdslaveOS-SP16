@@ -29,6 +29,9 @@
 //   kPhaserQuirkPeriod44k   FX-380 (= FX-1380): the LFO period of setFrequency/setPeriodMs from a literal 44,100 Hz
 //                           (the initialisation uses fs). Sixteen: the real fs. Identical at 44.1 kHz.
 //
+//   kPhaserQuirkFixedForm  Always use the original all-pass state during fast sweeps.
+//                          Sixteen temporarily uses transposed form to avoid amplifying stored signal.
+//
 // NEON: L/R in the two lanes of a float32x2_t through the whole per-sample chain (feedback low-pass, six
 // all-passes, gain), the reference's own kernel layout (0x10cf40, NEON, 2 lanes); the scalar reference does the same
 // operations per channel. Budget 14k cycles / block on the A9 (tests/bench/fx/phaser.cpp).
@@ -45,6 +48,7 @@
 namespace fx
 {
 constexpr std::uint32_t kPhaserQuirkPeriod44k = 1u << 0; // FX-380
+constexpr std::uint32_t kPhaserQuirkFixedForm = 1u << 1;
 
 inline constexpr std::string_view kPhaserOptions[] = {"fx.phaser.sync"};
 
@@ -91,8 +95,10 @@ private:
     void updateRange(bool setCount) noexcept;
     void coefficientTargets() noexcept; // aT_ from the last LFO values of the block (lL_, lR_)
     float coefOf(float u) const noexcept; // a = (w − 1)/(w + 1), w = lo + u³·(hi − lo)
-    void kernelScalar(float* l, float* r, float dfb, const float* da) noexcept;
-    void kernelVector(float* l, float* r, float dfb, const float* da) noexcept; // bit-equal to kernelScalar
+    template <bool transposed>
+    float kernelChannel(float* buf, int ch, float dfb, float da) noexcept;
+    bool transpose(int ch, float da) const noexcept;
+    void kernelVector(float* l, float* r, float dfb, const float* da) noexcept; // bit-equal to kernelChannel<false>
 
     double fs_ = 44100.0;
     float fsf_ = 44100.0f;
@@ -102,6 +108,8 @@ private:
     float tLo_ = 0.0f, tHi_ = 0.0f, aLo_ = 0.0f, aHi_ = 0.0f, gHi_ = 0.5f, gLo_ = 0.7f;
     float pole_ = 0.0f, pole1_ = 0.0f;
     float loT_ = 0.0f, hiT_ = 0.0f;
+    float frequencyValue_ = 0.0f, frequencyHz_ = 0.0f;
+    bool rangeParity_ = false;
     float fb_ = 0.0f, fbT_ = 0.0f, periodMs_ = 0.0f;
     float y_[2]{}, s_[2]{}, a_[2]{}, aT_[2]{};
     float z_[kStages][2]{};

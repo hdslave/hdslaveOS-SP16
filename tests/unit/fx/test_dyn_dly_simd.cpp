@@ -19,6 +19,7 @@
 #include <catch_amalgamated.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -120,7 +121,16 @@ TEST_CASE("fx.dyn: simd_vs_scalar_compressor — kernels and processVector equal
                 l[2] = l[static_cast<std::size_t>(n - 1)] = 2.0f;
             int pa = 0, pb = 0;
             const float a = ck::scalar::peakDetect(l.data(), r.data(), n, pa);
-            const float b = ck::vec::peakDetect(l.data(), r.data(), n, pb);
+            float peakL, peakR;
+            const float b = ck::vec::peakDetect(l.data(), r.data(), n, pb, peakL, peakR);
+            float expectedL = 0.0f, expectedR = 0.0f;
+            for (int i = 0; i < n; ++i)
+            {
+                expectedL = std::max(expectedL, std::abs(l[i]));
+                expectedR = std::max(expectedR, std::abs(r[i]));
+            }
+            CHECK(peakL == expectedL);
+            CHECK(peakR == expectedR);
             INFO("n " << n << " rep " << rep);
             CHECK(dsp::bitsOf(a) == dsp::bitsOf(b));
             CHECK(pa == pb);
@@ -310,6 +320,47 @@ TEST_CASE("fx.dly: simd_vs_scalar_delayBus — processVector equals processScala
                                        });
 }
 
+TEST_CASE("fx.dly: bus spread endpoints and feedback ramps agree across a history wrap", "[fx][delayBus][simd]")
+{
+    const base::os::ScopedDenormalsOff ftz;
+    fx::SendDelay scalar, vector;
+    for (auto* e : {&scalar, &vector})
+    {
+        e->prepare(44100.0, N);
+        e->setQuirkProfile(fx::kQuirkProfileSixteen);
+        e->setParam(0, 0.0f); // 10 ms so each setting produces several repeats
+        e->setParam(2, 1.0f);
+        e->setParam(3, 0.0f);
+        e->reset();
+    }
+    Noise rng;
+    // Keep running past the four-second history plus its wrap margin.
+    constexpr int wrap = (4 * 44100 + 2500) / N;
+    for (int block = 0; block < wrap + 64; ++block)
+    {
+        if (block % 32 == 0)
+        {
+            const int step = (block / 32) % 3;
+            for (auto* e : {&scalar, &vector})
+            {
+                e->setParam(1, step == 0 ? 0.0f : 0.625f);
+                e->setParam(4, 0.5f * static_cast<float>(step));
+            }
+        }
+        float l[N], r[N], a[N], b[N];
+        for (int i = 0; i < N; ++i)
+        {
+            l[i] = a[i] = rng.next(0.5f);
+            r[i] = b[i] = rng.next(0.25f);
+        }
+        scalar.processScalar(l, r, 120.0f);
+        vector.processVector(a, b, 120.0f);
+        CAPTURE(block);
+        REQUIRE(same(l, a, N));
+        REQUIRE(same(r, b, N));
+    }
+}
+
 TEST_CASE("fx.dly: simd_vs_scalar_reverb — processVector equals processScalar bit for bit", "[fx][reverb][simd]")
 {
     for (auto q : {fx::kQuirkProfileSixteen, fx::kQuirkProfileReference})
@@ -424,11 +475,54 @@ TEST_CASE("fx.dly: simd_vs_scalar kernels — stepped filter, all-pass, FDN", "[
             pa->process<false>(l1, n);
             pb->process<true>(l2, n);
             REQUIRE(same(l1, l2, n));
-            fa->process<false>(l1, xr, ol1, or1, d0, d1, n);
-            fb->process<true>(l2, xr, ol2, or2, d0, d1, n);
+            rv::Fdn8::Filters end{};
+            const bool moving = blk % 7 == 0;
+            if (moving)
+                for (int i = 0; i < rv::Fdn8::kLines; ++i)
+                {
+                    end.a[i] = 0.65f * rng.unit();
+                    end.b[i] = 0.35f * (1.0f - end.a[i]);
+                }
+            fa->process<false>(l1, xr, ol1, or1, d0, d1, n, moving ? &end : nullptr);
+            fb->process<true>(l2, xr, ol2, or2, d0, d1, n, moving ? &end : nullptr);
             INFO("block " << blk << " n " << n);
             REQUIRE(same(ol1, ol2, n));
             REQUIRE(same(or1, or2, n));
         }
     }
+}
+
+TEST_CASE("Ducker curve targets keep the double precision attack rounding", "[fx][ducker]")
+{
+    using fx::effects::Ducker;
+    for (const float curve : {0.0f, 0.13f, 0.49999997f, 0.50000006f, 0.61f, 0.99f, 1.0f})
+        for (const float depth : {0.2f, 0.731f, 1.0f})
+        {
+            Ducker duck;
+            duck.prepare(44100, N);
+            duck.setParam(0, 0.0031f);
+            duck.setParam(1, curve);
+            duck.setParam(5, depth);
+            duck.reset();
+            const int length = duck.attackSamples();
+            REQUIRE(length > N);
+            float actual[N];
+            renderGain(duck, actual, 0);
+            const auto c = static_cast<float>(std::pow(100.0, static_cast<double>(curve + curve - 1.0f)));
+            float g = 1.0f, phase = 0.0f, increment = 0.0f;
+            for (int i = 0; i < N; ++i)
+            {
+                if (i % Ducker::kStep == 0)
+                {
+                    phase += (1.0f / static_cast<float>(length)) * static_cast<float>(Ducker::kStep);
+                    const double v = std::pow(static_cast<double>(c), static_cast<double>(phase));
+                    const double t = 1.0 - (v - 1.0) / static_cast<double>(c - 1.0f);
+                    const float target = static_cast<float>(static_cast<double>(1.0f - depth) +
+                                                            t * static_cast<double>(depth));
+                    increment = (target - g) / static_cast<float>(Ducker::kStep);
+                }
+                g += increment;
+                REQUIRE(actual[i] == g);
+            }
+        }
 }

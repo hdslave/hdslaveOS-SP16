@@ -10,6 +10,7 @@
 
 #include <catch_amalgamated.hpp>
 
+#include <algorithm>
 #include <cmath>
 
 using namespace ::fx;
@@ -168,4 +169,78 @@ TEST_CASE("distortion: registration — page order, internal indices, defaults",
     CHECK(reg.at("fx1.distortion.loFreq").defaultValue == 0.0f);
     CHECK(reg.at("fx1.distortion.drive").lockable);
     CHECK_FALSE(reg.at("send.distortion.drive").lockable);
+}
+
+TEST_CASE("distortion: high drive suppresses folded partials and retains the low harmonics", "[fx_color][distortion]")
+{
+    // Coherent tones. At bin 421 both the third and fifth fold, the fifth landing near DC at bin 57.
+    constexpr int length = 2048;
+    for (double fs : {44100.0, 48000.0, 96000.0})
+    {
+        for (int bin : {43, 421})
+        {
+            Distortion e;
+            e.prepare(fs, N);
+            defaults(e);
+            e.setParam(0, 1.0f);
+            e.reset();
+            const auto in = sine(3 * length, fs * bin / length, fs, 0.25f);
+            const auto out = leftOf(runDirect(e, in, in, fs));
+            const auto amplitude = [&](int harmonic) {
+                double re = 0.0, im = 0.0;
+                for (int i = 0; i < length; ++i)
+                {
+                    const double a = 6.283185307179586 * harmonic * bin * i / length;
+                    const double x = out[static_cast<std::size_t>(2 * length + i)];
+                    re += x * std::cos(a);
+                    im += x * std::sin(a);
+                }
+                return 2.0 * std::hypot(re, im) / length;
+            };
+            INFO("fs " << fs << " bin " << bin);
+            const double fundamental = amplitude(1);
+            REQUIRE(fundamental > 0.58);
+            if (bin == 421)
+            {
+                CHECK(amplitude(3) < 0.17 * fundamental);
+                CHECK(amplitude(5) < 0.055 * fundamental);
+            }
+            else
+            {
+                CHECK(fundamental == Catch::Approx(0.88).margin(0.025));
+                CHECK(amplitude(3) / fundamental == Catch::Approx(0.33).margin(0.025));
+                CHECK(amplitude(5) / fundamental == Catch::Approx(0.2).margin(0.025));
+            }
+        }
+    }
+}
+
+TEST_CASE("distortion: clean drive is unchanged and driven history is continuous per channel", "[fx_color][distortion]")
+{
+    constexpr int count = 8 * N;
+    const auto input = noise(count, 21, 0.25f);
+    std::vector<float> shifted(count);
+    std::copy_n(input.begin(), count - 13, shifted.begin() + 13);
+    Distortion e, point;
+    for (auto* effect : {&e, &point})
+    {
+        effect->prepare(44100.0, N);
+        defaults(*effect);
+        effect->reset();
+    }
+    point.setQuirkProfile(kDistQuirkPointClip);
+    CHECK(sameBits(runDirect(e, input, shifted, 44100.0), runDirect(point, input, shifted, 44100.0)));
+
+    e.setParam(0, 0.75f);
+    e.reset();
+    const auto out = runDirect(e, input, shifted, 44100.0);
+    REQUIRE(out.front() != 0.0f);
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        const auto j = i < 13 ? 0 : i - 13;
+        const float expected = i < 13 ? 0.0f : out[2 * N * (j / N) + j % N];
+        REQUIRE(out[2 * N * (i / N) + N + i % N] == expected);
+    }
+    e.reset();
+    CHECK(sameBits(out, runDirect(e, input, shifted, 44100.0)));
 }

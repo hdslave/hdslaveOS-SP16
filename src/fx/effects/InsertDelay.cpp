@@ -76,7 +76,7 @@ void InsertDelay::init() noexcept // the constructor 0x103488
     syncV_ = 0;
     bpmV_ = 120.0f;
     timeV_ = 0.5f;
-    dirty_ = false;
+    pendingTone_ = pendingParams_ = true;
     mod_.init();
     fb_.snap(0.0f);
     hiCut_.init();
@@ -85,13 +85,21 @@ void InsertDelay::init() noexcept // the constructor 0x103488
 void InsertDelay::setParam(int index, float value01) noexcept // slot 14: store only
 {
     if (index >= 0 && index < base::kKnobs)
+    {
         p_[index].set(value01);
+        if (index != 0)
+            pendingTone_ = true;
+        pendingParams_ = true;
+    }
 }
 
 void InsertDelay::setOption(int which, int value) noexcept
 {
     if (which == kOptSync)
+    {
         sync_.set(static_cast<float>(value));
+        pendingParams_ = true;
+    }
     else if (which == kOptMode)
         colour_.set(value == 1);
     else if (which == kClearState && value != 0)
@@ -100,26 +108,28 @@ void InsertDelay::setOption(int which, int value) noexcept
 
 void InsertDelay::applyParams() noexcept // slot 32 0x102f30: SYNC → BPM → TIME → FEEDBACK → HI CUT
 {
+    bool timeChanged = false;
     if (sync_.changed())
     {
         syncV_ = sync_.get();
-        dirty_ = true;
+        timeChanged = true;
     }
     if (bpm_.changed())
     {
         bpmV_ = bpm_.get();
-        dirty_ = true;
+        timeChanged = true;
     }
     if (p_[0].changed())
     {
         timeV_ = p_[0].get();
-        dirty_ = true;
+        timeChanged = true;
     }
-    if (dirty_)
+    if (timeChanged)
     {
         mod_.setDelay(syncV_ != 0 ? syncMs(timeV_, bpmV_) : freeMs(timeV_));
-        dirty_ = false;
     }
+    if (! pendingTone_)
+        return;
     if (p_[1].changed())
         fb_.setTarget(feedbackGain(p_[1].get()));
     if (p_[2].changed())
@@ -128,6 +138,7 @@ void InsertDelay::applyParams() noexcept // slot 32 0x102f30: SYNC → BPM → T
 
 void InsertDelay::reset() noexcept // slot 27 0x102d04: slot 32, then 0x103d20 (slot 32 again, module reset, ramps)
 {
+    pendingTone_ = true;
     if ((quirks_ & kDelayQuirkCtorTime) == 0) // Sixteen (FX-682 fix, FX-056): the stored values always apply
     {
         for (auto& p : p_)
@@ -137,6 +148,7 @@ void InsertDelay::reset() noexcept // slot 27 0x102d04: slot 32, then 0x103d20 (
     }
     applyParams();
     applyParams();
+    pendingTone_ = pendingParams_ = true;
     colour_.reset(colour_.tape());
     const bool referenceTime = (quirks_ & kDelayQuirkGatedTime) != 0;
     const bool stale = (quirks_ & kDelayQuirkStaleRing) != 0;
@@ -149,8 +161,12 @@ void InsertDelay::reset() noexcept // slot 27 0x102d04: slot 32, then 0x103d20 (
 
 template <bool Vec> void InsertDelay::run(float* left, float* right, float bpm) noexcept // slot 25 0x102cc0
 {
-    bpm_.set(bpm); // the processor's tempo feed (parameter 7), consumed by the change detection
-    applyParams();
+    if (pendingParams_ || bpm != bpm_.get())
+    {
+        bpm_.set(bpm);
+        applyParams();
+        pendingTone_ = pendingParams_ = false;
+    }
     constexpr int n = base::kBlockFrames;
     int pos = 0;
     while (n - pos > 0) // slot 33 0x102d3c: one chunk per block (D >= 441), split only inside the module's read
@@ -161,17 +177,9 @@ template <bool Vec> void InsertDelay::run(float* left, float* right, float bpm) 
         mod_.read<Vec>(y, c, warmUp_, colour_.tape());
         hiCut_.process<Vec>(yL_ + pos, yR_ + pos, c);
         colour_.process(yL_ + pos, yR_ + pos, c);
-        copy<Vec>(wL_ + pos, yL_ + pos, c);
-        copy<Vec>(wR_ + pos, yR_ + pos, c);
-        smoothMul<Vec>(fb_, wL_ + pos, wR_ + pos, c); // × g (147-sample ramp)
-        add<Vec>(wL_ + pos, left + pos, c);           // in + g·y
-        add<Vec>(wR_ + pos, right + pos, c);
-        const float* w[2] = {wL_ + pos, wR_ + pos};
-        mod_.write(w, c);
+        mod_.finish<Vec>(fb_, left + pos, right + pos, yL_ + pos, yR_ + pos, c);
         pos += c;
     }
-    copy<Vec>(left, yL_, n); // wet only
-    copy<Vec>(right, yR_, n);
 }
 
 void InsertDelay::processScalar(float* left, float* right, float bpm) noexcept

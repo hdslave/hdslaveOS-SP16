@@ -23,6 +23,8 @@
 //                          position 2) make a first value equal to them a no-op — e.g. CUT OFF 0.5 at the first
 //                          activation keeps the constructor's 1 kHz. Sixteen: the first parameter set always applies
 //                          (an option never set means the app default, Off / Post).
+//   kLoFiQuirkReductionOff  The top step still samples at 44.1 kHz. Sixteen releases the hold immediately at OFF.
+//   kLoFiQuirkStepBits     Switch bit depths instantly. Sixteen blends the two levels over one block.
 // FX-982: a bit-depth index past the table is clamped (unreachable through the shell, FX-057).
 //
 // NEON: preamp/clip and crusher 4 samples per vector (the square root stays the exact VFP vsqrt, our choice: so
@@ -42,6 +44,8 @@ namespace fx
 constexpr std::uint32_t kLoFiQuirkClosedGates = 1u << 0; // FX-980
 constexpr std::uint32_t kLoFiQuirkHoldPhase = 1u << 1;   // FX-981
 constexpr std::uint32_t kLoFiQuirkChangeTrap = 1u << 2;  // research F026 (our quirk bit)
+constexpr std::uint32_t kLoFiQuirkReductionOff = 1u << 3;
+constexpr std::uint32_t kLoFiQuirkStepBits = 1u << 4;
 
 class LoFi final : public EffectBase
 {
@@ -129,7 +133,7 @@ private:
     void applyParams() noexcept;
     void preamp(float* l, float* r, int n) noexcept;
     void crush(float* l, float* r, int n) noexcept;
-    void sampleHold(float* l, float* r, int n) noexcept;
+    template <bool sparse> void sampleHold(float* l, float* r, int n) noexcept;
     void chain(float* l, float* r, int n) noexcept;
     void applyStartUpProfile() noexcept;
 
@@ -141,8 +145,9 @@ private:
     int preN_ = 44, preCnt_ = 0;
     float preT_ = 1.0f, preC_ = 1.0f, preInc_ = 0.0f;
     // crusher (+0x49c)
-    int bits_ = 32;
-    float scale_ = 256.0f, inv_ = 1.0f / 256.0f;
+    float scale_ = 0.0f, inv_ = 0.0f; // zero scale bypasses the crusher
+    float previousScale_ = 0.0f;
+    int blendAt_ = 0;
     // sample-and-hold (+0x4a0)
     float shPhase_ = 1.0f, shStep_ = 1.0f, shHold_[2]{};
     Filter filt_;

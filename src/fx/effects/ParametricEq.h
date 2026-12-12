@@ -136,10 +136,12 @@ private:
 
     double fs_ = 44100.0;
     std::uint32_t quirks_ = 0;
+    bool paramsPending_ = true;
     bool pristine_ = true, parityMaths_ = false;
     bool userSet_[8]{};
     dsp::filt::RefParam p_[8]{};
     Band bands_[2]{};
+    float invLogF_ = 0.0f, invLogQ_ = 0.0f; // updated with the glide multipliers
     float mF_ = 1.0f, mFi_ = 1.0f, mQ_ = 1.0f, mQi_ = 1.0f; // the static initialiser's glide multipliers
 };
 } // namespace fx::effects

@@ -26,8 +26,22 @@ struct F32x2
         return {{a, b}};
 #endif
     }
-    static APP_ALWAYS_INLINE F32x2 load(const float* p) noexcept { return set(p[0], p[1]); }
-    static APP_ALWAYS_INLINE F32x2 splat(float x) noexcept { return set(x, x); }
+    static APP_ALWAYS_INLINE F32x2 load(const float* p) noexcept
+    {
+#if APP_SIMD_NEON
+        return {vld1_f32(p)};
+#else
+        return set(p[0], p[1]);
+#endif
+    }
+    static APP_ALWAYS_INLINE F32x2 splat(float x) noexcept
+    {
+#if APP_SIMD_NEON
+        return {vdup_n_f32(x)};
+#else
+        return set(x, x);
+#endif
+    }
     APP_ALWAYS_INLINE float lo() const noexcept
     {
 #if APP_SIMD_NEON
@@ -50,8 +64,12 @@ struct F32x2
     }
     APP_ALWAYS_INLINE void store(float* p) const noexcept
     {
+#if APP_SIMD_NEON
+        vst1_f32(p, v);
+#else
         p[0] = lo();
         p[1] = hi();
+#endif
     }
 };
 

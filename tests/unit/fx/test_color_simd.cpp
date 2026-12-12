@@ -12,6 +12,8 @@
 
 #include <catch_amalgamated.hpp>
 
+#include <iterator>
+
 using namespace ::fx;
 using namespace colortest;
 
@@ -105,5 +107,39 @@ TEST_CASE("simd_vs_scalar_distortion: vector kernels equal the scalar references
                 e->reset();
             }
             CHECK(sameBits(runDirect(a, inL, inR, 48000.0), runDirect(b, inL, inR, 48000.0)));
+        }
+}
+
+TEST_CASE("lofi: sparse and dense captures keep the bit blend across rate and position edits", "[fx_color][lofi][simd]")
+{
+    for (double fs : {44100.0, 48000.0, 96000.0})
+        for (auto mask : {kQuirkProfileSixteen, kQuirkProfileReference})
+        {
+            CAPTURE(fs, mask);
+            LoFi a, b;
+            b.useScalarKernels(true);
+            for (auto* e : {&a, &b})
+            {
+                e->prepare(fs, N);
+                e->setQuirkProfile(mask);
+                e->setOption(LoFi::kOptFilterType, LoFi::kLowPass);
+                e->setParam(1, 0.3f);
+                e->setParam(2, 0.25f);
+                e->reset();
+            }
+            constexpr float rates[] = {0.1f, 0.52f, 0.85f, 0.91f, 0.98f, 1.0f, 0.0f};
+            const auto l = noise(N, 89), r = noise(N, 134);
+            for (int i = 0; i < 96; ++i)
+            {
+                CAPTURE(i);
+                for (auto* e : {&a, &b})
+                {
+                    e->setParam(1, rates[(i / 4) % std::size(rates)]);
+                    e->setParam(2, i % 3 == 0 ? 1.0f : static_cast<float>(i % 14) / 17.0f);
+                    if (i % 12 == 0)
+                        e->setOption(LoFi::kOptPosition, (i / 12) % 2);
+                }
+                REQUIRE(sameBits(runDirect(a, l, r, fs), runDirect(b, l, r, fs)));
+            }
         }
 }

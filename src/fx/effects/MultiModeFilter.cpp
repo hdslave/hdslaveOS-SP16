@@ -104,6 +104,7 @@ void MultiModeFilter::clear() noexcept
     // the static initialiser 0x13a28: 50^(1/100) = 10^(log10f(50) / 100)
     qUp_ = static_cast<float>(std::pow(10.0, static_cast<double>(dsp::fdlibm::log10f(50.0f) / 100.0f)));
     qDn_ = 1.0f / qUp_;
+    invLogQ_ = 1.0f / dsp::fdlibm::log10f(qUp_);
     qMult_ = qUp_;
     qSteps_ = 0;
     next_ = 0.0f;
@@ -125,6 +126,7 @@ void MultiModeFilter::clear() noexcept
 // value of every parameter.
 void MultiModeFilter::armQuirks() noexcept
 {
+    paramsPending_ = true;
     const bool trap = (quirks_ & kQuirkChangeTrap) != 0;
     for (int i = 0; i < 8; ++i)
     {
@@ -154,6 +156,7 @@ void MultiModeFilter::setParam(int index, float value01) noexcept
         return;
     p_[index].set(value01);
     userSet_[index] = true;
+    paramsPending_ = true;
 }
 
 void MultiModeFilter::setOption(int which, int value) noexcept
@@ -162,11 +165,13 @@ void MultiModeFilter::setOption(int which, int value) noexcept
     {
         p_[base::kKnobs].setChoice(refTypeOf(value));
         userSet_[base::kKnobs] = true;
+        paramsPending_ = true;
     }
     else if (which == kOptSlope)
     {
         p_[7].setChoice(refDbOf(value));
         userSet_[7] = true;
+        paramsPending_ = true;
     }
     else if (which == kClearState && value != 0)
         clear();
@@ -191,6 +196,7 @@ void MultiModeFilter::setGlide(float g) noexcept // container set_glide_steps
     const float e = dsp::fdlibm::log10f(1000.0f) / g;
     up48_ = static_cast<float>(std::pow(10.0, static_cast<double>(e)));
     dn4c_ = 1.0f / up48_;
+    invLogF_ = 1.0f / dsp::fdlibm::log10f(up48_);
 }
 
 void MultiModeFilter::setKind(int k) noexcept // tail of 0x107c24
@@ -203,6 +209,11 @@ void MultiModeFilter::setKind(int k) noexcept // tail of 0x107c24
 // 0x107d18: CUTOFF, Q, GAIN, GLIDE, then FILTERTYPE + FILTERDB (both evaluated every block); index 4 is never read.
 void MultiModeFilter::applyParams() noexcept
 {
+    // Every changed() below is consumed in this call. Filter glides and gates
+    // keep running independently of new parameter posts.
+    if (! paramsPending_)
+        return;
+    paramsPending_ = false;
     if (p_[0].changed())
     {
         cutT_ = cutoffOf(p_[0].get());
@@ -236,10 +247,10 @@ void MultiModeFilter::rampSetup() noexcept
     using dsp::fdlibm::log10f;
     if (dirty41_)
     {
-        const int n = rnd(dsp::absf((1.0f / log10f(up48_)) * log10f(cutT_ / cutC_)));
+        const int n = rnd(dsp::absf(invLogF_ * log10f(cutT_ / cutC_)));
         cutSteps_ = n + 1;
         cutMult_ = cutT_ > cutC_ ? up48_ : dn4c_;
-        const int n2 = rnd(dsp::absf((1.0f / log10f(qUp_)) * log10f(qT_ / qC_)));
+        const int n2 = rnd(dsp::absf(invLogQ_ * log10f(qT_ / qC_)));
         qSteps_ = n2 + 1;
         qMult_ = qT_ > qC_ ? qUp_ : qDn_;
         next_ = 44.1f;

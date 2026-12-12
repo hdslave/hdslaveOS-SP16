@@ -2,8 +2,8 @@
 // A sequencer-triggered gain envelope with NO audio key: on every sounding trigger of the Source track the gain falls
 // from 1 to 1 − Depth over the attack and rises back to 1 over the release, along the curves c = 100^(2v − 1).
 // Reference profile follows the MIT model tools/fx/ducker.py (slot 25 `process`, the update 0xf6630, the attack and
-// release segments, the retrigger re-entry), with std::pow / std::log10 in double rounded to float where the model
-// uses its correctly rounded pow and its fdlibm log10f port (goldens at 1e-6).
+// release segments, the retrigger re-entry). Curve targets are computed in double with a fallback to std::pow
+// near a float rounding boundary. Retrigger uses std::log10 in double (goldens at 1e-6).
 //
 // Per 64-frame block (in place, wet only; shell: dry 0 / wet 1, gate 0, no HPF):
 //   host rule (FX-1242/1243, F201): TRIGGER = ctx.triggerMask bit of Source, OFFSET = ctx.triggerOffset[Source],
@@ -124,7 +124,7 @@ private:
     // ducker.py fields (+0x544 … +0x594)
     float attack_ = 0.5f, release_ = 0.5f, ca_ = 1.0f, cr_ = 1.0f, depth_ = 0.0f, bpm_ = 120.0f;
     int sync_ = 0, trig_ = 0, offset_ = 0;
-    bool dirty_ = true;
+    bool paramsPending_ = true, dirty_ = true;
     float g_ = 1.0f, incA_ = 0.0f, incR_ = 0.0f;
     int cnt_ = 0;
     bool aDone_ = false, rDone_ = false;

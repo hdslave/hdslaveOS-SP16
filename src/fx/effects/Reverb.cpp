@@ -1,11 +1,13 @@
 // Reverb — see Reverb.h.
 #include "base/Limits.h"
+#include "base/simd/StereoPair.h"
 #include "fx/effects/Reverb.h"
 
 #include "fx/EffectRegistryOrder.h"
 #include "fx/effects/Effects.h"
 #include "fx/FxShell.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace fx
@@ -23,7 +25,7 @@ constexpr float kDiffMsR[Reverb::kDiffusers] = {3.73f, 4.21f, 9.47f, 12.31f};
 constexpr float kDiffG[Reverb::kDiffusers] = {0.75f, 0.75f, 0.625f, 0.625f};
 constexpr float kModMs = 0.25f;                                         // ± line modulation
 constexpr double kModHz[Reverb::kLines / 2] = {0.53, 0.71, 0.89, 1.07}; // lines 1, 3, 5, 7
-constexpr float kRoomGlide = 0.03f; // samples per sample on the line that moves furthest (≈ 3 % pitch while gliding)
+constexpr float kRoomGlide = dsp::reverb::Fdn8::kRoomGlide; // samples per sample on the line that moves furthest (≈ 3 % pitch while gliding)
 constexpr float kPreGlide = 0.15f;  // pre-delay glide, samples per sample
 constexpr float kCoefSmooth = 0.3f; // per block toward the coefficient targets (≈ 5 ms)
 constexpr float kInvSqrt8 = 0.35355339f;
@@ -107,6 +109,8 @@ float Reverb::baseDelayMs(int line) noexcept
 void Reverb::prepare(double sampleRate, int)
 {
     fs_ = sampleRate;
+    inGain_.prepare(fs_);
+    width_.prepare(fs_);
     spm_ = static_cast<float>(sampleRate / 1000.0);
     depth_ = kModMs * spm_;
     bytes_ = 0;
@@ -120,8 +124,6 @@ void Reverb::prepare(double sampleRate, int)
     for (int i = 0; i < kLines; ++i)
         dMax_[i] = oddRound(kBaseMs[i] * spm_) + depth_ + 2.0f;
     bytes_ += fdn_.prepare(dMax_);
-    const float in[kLines] = {0.0f, 1.0f, -1.0f, 1.0f, 0.0f, 1.0f, -1.0f, 1.0f}; // 1–3 left, 5–7 right
-    fdn_.setInputGains(in);
     hpA_ = static_cast<float>(1.0 / (1.0 + 2.0 * dsp::delay::kPi * 80.0 / sampleRate));
     lpC_ = static_cast<float>(1.0 - std::exp(-2.0 * dsp::delay::kPi * 12000.0 / sampleRate));
     for (int i = 0; i < kLines / 2; ++i)
@@ -224,34 +226,49 @@ void Reverb::targets(bool snap) noexcept
     }
     if (decayChanged)
     {
-        lastP_[2] = p_[2];
-        lastP_[3] = p_[3];
-        const double T = static_cast<double>(t60(p_[2]));
-        const double fd = static_cast<double>(dampingHz(p_[3], fs_));
+        if (p_[2] != lastP_[2])
+        {
+            lastP_[2] = p_[2];
+            decaySeconds_ = t60(p_[2]);
+        }
+        if (p_[3] != lastP_[3])
+        {
+            lastP_[3] = p_[3];
+            dampingHz_ = dampingHz(p_[3], fs_);
+        }
         for (int i = 0; i < kLines; ++i)
         {
             float a = 0.0f, b = 0.0f;
-            dsp::reverb::absorbent(static_cast<double>(dTgt_[i]), fs_, T, fd, static_cast<double>(kDampRatio), a, b);
+            dsp::reverb::absorbent(dTgt_[i], fs_, decaySeconds_, dampingHz_, kDampRatio, a, b);
             aTgt_[i] = a;
             bTgt_[i] = b * kInvSqrt8;
         }
-        inGain_ = inputGain(p_[2]) * kInCal;
+        const float gain = inputGain(p_[2]) * kInCal;
+        if (snap)
+            inGain_.snap(gain);
+        else
+            inGain_.setTarget(gain);
         coefMoving_ = true;
     }
     if (p_[4] != lastP_[4])
     {
         lastP_[4] = p_[4];
-        width_ = 1.0f + clamp01(p_[4]);
+        const float width = 1.0f + clamp01(p_[4]);
+        if (snap)
+            width_.snap(width);
+        else
+            width_.setTarget(width);
     }
     outGain_ = kOut;
     earlyGain_ = kEarly;
     // blocks of silence before the network may have received everything: pre-delay + diffusion + longest line
-    float span = pdTgt_ + depth_;
+    // While a tap glides down, the old read position can still have an entire hit ahead of it.
+    float span = std::max(pdCur_, pdTgt_) + depth_;
     for (int j = 0; j < kDiffusers; ++j)
         span += static_cast<float>(apL_[j].delay() > apR_[j].delay() ? apL_[j].delay() : apR_[j].delay());
     float longest = 0.0f;
     for (int i = 0; i < kLines; ++i)
-        longest = dTgt_[i] > longest ? dTgt_[i] : longest;
+        longest = std::max(longest, std::max(dCur_[i], dTgt_[i]));
     quietNeeded_ = static_cast<int>((span + longest) / static_cast<float>(kN)) + 2;
     if (snap)
         coefficients(true);
@@ -267,17 +284,21 @@ void Reverb::coefficients(bool snap) noexcept
         float a = aTgt_[i], b = bTgt_[i];
         if (! snap)
         {
-            const float da = aTgt_[i] - aCur_[i], db = bTgt_[i] - bCur_[i];
+            const float da = aTgt_[i] - fdn_.filterA(i), db = bTgt_[i] - fdn_.filterB(i);
             if (std::fabs(da) > 1.0e-6f || std::fabs(db) > 1.0e-7f)
             {
-                a = aCur_[i] + da * kCoefSmooth;
-                b = bCur_[i] + db * kCoefSmooth;
+                a = fdn_.filterA(i) + da * kCoefSmooth;
+                b = fdn_.filterB(i) + db * kCoefSmooth;
                 moving = true;
             }
         }
-        aCur_[i] = a;
-        bCur_[i] = b;
-        fdn_.setFilter(i, a, b);
+        if (snap)
+            fdn_.setFilter(i, a, b);
+        else
+        {
+            blockEnd_.a[i] = a;
+            blockEnd_.b[i] = b;
+        }
     }
     coefMoving_ = moving;
 }
@@ -287,7 +308,7 @@ void Reverb::coefficients(bool snap) noexcept
 template <bool Vec> void Reverb::run(float* l, float* r) noexcept
 {
     APP_FX_NOFUSE
-    const bool silent = peak(l, r, kN) <= kWakeLevel;
+    const bool silent = std::abs(l[0]) <= kWakeLevel && peak(l, r, kN) <= kWakeLevel;
     if (silent)
     {
         if (quiet_ < (1 << 30))
@@ -311,13 +332,16 @@ template <bool Vec> void Reverb::run(float* l, float* r) noexcept
         }
     }
     targets(false);
+    const bool glideFilters = coefMoving_; // include the last block that reaches the target
     coefficients(false);
 
     // pre-delay (write first: any delay >= 0 reads ages n + D − k >= 1)
-    dsp::delay::mul<Vec>(l, inGain_, kN);
-    dsp::delay::mul<Vec>(r, inGain_, kN);
-    pdL_.write(l, kN);
-    pdR_.write(r, kN);
+    dsp::delay::smoothMul<Vec>(inGain_, l, r, kN);
+    // The write precedes the read, so include this block in the retained
+    // age and allow the tap to recede by kPreGlide per frame until wrap.
+    const int keep = dsp::reverb::Ring::retention(pdCur_ + kN, kPreGlide);
+    pdL_.write(l, kN, keep);
+    pdR_.write(r, kN, keep);
     const float pd0 = pdCur_;
     if (pdProg_ < 1.0f)
     {
@@ -340,6 +364,22 @@ template <bool Vec> void Reverb::run(float* l, float* r) noexcept
 
     // input band: one-pole HPF 80 Hz y = a·y1 + a·(x − x1), one-pole LPF 12 kHz z = (1 − c)·z1 + c·y (both channels
     // in one loop: four short independent recursions)
+    if constexpr (Vec)
+    {
+        using base::simd::F32x2;
+        F32x2 hx = F32x2::load(hpX_), hy = F32x2::load(hpY_), ly = F32x2::load(lpY_);
+        const auto a = F32x2::splat(hpA_), c = F32x2::splat(lpC_), c1 = F32x2::splat(1.0f - lpC_);
+        base::simd::processStereoPairs(xl, xr, kN, [&](F32x2 x) noexcept {
+            hy = hy * a + (x - hx) * a;
+            hx = x;
+            ly = ly * c1 + hy * c;
+            return ly;
+        });
+        hx.store(hpX_);
+        hy.store(hpY_);
+        ly.store(lpY_);
+    }
+    else
     {
         float hxl = hpX_[0], hyl = hpY_[0], lyl = lpY_[0], hxr = hpX_[1], hyr = hpY_[1], lyr = lpY_[1];
         const float a = hpA_, c = lpC_, c1 = 1.0f - lpC_;
@@ -382,30 +422,49 @@ template <bool Vec> void Reverb::run(float* l, float* r) noexcept
             mod_[i] = depth_ * lfo_[i >> 1].advance();
         d1[i] = dCur_[i] + mod_[i];
     }
-    alignas(16) float fl[kN], fr[kN];
-    fdn_.process<Vec>(xl, xr, fl, fr, d0, d1, kN);
+    // The pre-delay already owns this block's input. Write the late field
+    // directly into the output and add the diffused input below.
+    fdn_.process<Vec, true>(xl, xr, l, r, d0, d1, kN, glideFilters ? &blockEnd_ : nullptr);
 
     // wet = late + early (the diffused input), then the width
-    dsp::delay::mul<Vec>(fl, outGain_, kN);
-    dsp::delay::mul<Vec>(fr, outGain_, kN);
-    dsp::delay::mul<Vec>(xl, earlyGain_, kN);
-    dsp::delay::mul<Vec>(xr, earlyGain_, kN);
-    dsp::delay::add<Vec>(fl, xl, kN);
-    dsp::delay::add<Vec>(fr, xr, kN);
-    if (width_ != 1.0f)
+    const bool moving = width_.ramping();
+    alignas(16) float widths[kN];
+    if (moving)
+        width_.block(widths, kN);
+    const bool stereo = moving || width_.current() != 1.0f;
+    if constexpr (Vec)
     {
-        const float w = 0.5f * width_;
-        for (int k = 0; k < kN; ++k)
+        using base::simd::F32x4;
+        static_assert(kN % 4 == 0);
+        for (int k = 0; k < kN; k += 4)
         {
-            const float m = (fl[k] + fr[k]) * 0.5f, s = (fl[k] - fr[k]) * w;
-            l[k] = m + s;
-            r[k] = m - s;
+            const auto left = F32x4::load(l + k) * outGain_ + F32x4::load(xl + k) * earlyGain_;
+            const auto right = F32x4::load(r + k) * outGain_ + F32x4::load(xr + k) * earlyGain_;
+            if (stereo)
+            {
+                const auto w = moving ? F32x4::load(widths + k) : F32x4::splat(width_.current());
+                const auto mid = (left + right) * 0.5f, side = (left - right) * (w * 0.5f);
+                (mid + side).store(l + k);
+                (mid - side).store(r + k);
+            }
+            else
+            {
+                left.store(l + k);
+                right.store(r + k);
+            }
         }
     }
     else
     {
-        dsp::delay::copy<Vec>(l, fl, kN);
-        dsp::delay::copy<Vec>(r, fr, kN);
+        for (int k = 0; k < kN; ++k)
+        {
+            const float left = l[k] * outGain_ + xl[k] * earlyGain_;
+            const float right = r[k] * outGain_ + xr[k] * earlyGain_;
+            const float w = 0.5f * (moving ? widths[k] : width_.current());
+            const float mid = (left + right) * 0.5f, side = (left - right) * w;
+            l[k] = stereo ? mid + side : left;
+            r[k] = stereo ? mid - side : right;
+        }
     }
 
     // sleep once the tail is gone

@@ -10,6 +10,7 @@
 
 #include <catch_amalgamated.hpp>
 
+#include <algorithm>
 #include <cmath>
 
 using namespace ::fx;
@@ -188,6 +189,48 @@ TEST_CASE("lofi: preamp clip, square-root crusher and sample-and-hold laws (FX-9
     CHECK(std::fabs(y.back() - 0.1733f) < 1e-3f);
 }
 
+TEST_CASE("lofi: live bit edits blend quantized levels for one block including OFF", "[fx_color][lofi]")
+{
+    for (double fs : {44100.0, 48000.0, 96000.0})
+        for (int pos : {0, 1})
+            for (bool instant : {false, true})
+            {
+                LoFi e;
+                e.prepare(fs, N);
+                defaults(e);
+                e.setOption(LoFi::kOptPosition, pos);
+                e.setQuirkProfile(instant ? kLoFiQuirkStepBits : 0u);
+                e.reset();
+                constexpr float v = 0.21f;
+                float last = v;
+                auto check = [&](float depth, float level)
+                {
+                    e.setParam(2, depth);
+                    alignas(16) float l[N], r[N];
+                    std::fill_n(l, N, v);
+                    std::fill_n(r, N, -v);
+                    e.process(l, r, context(fs));
+                    for (int i = 0; i < N; ++i)
+                    {
+                        const float t = static_cast<float>(i) / N;
+                        const float expected = instant ? level : last + t * (level - last);
+                        REQUIRE(std::fabs(l[i] - expected) < 1.0e-6f);
+                        REQUIRE(std::fabs(r[i] + expected) < 1.0e-6f);
+                    }
+                    last = level;
+                };
+                check(1.0f, v);
+                check(0.0f, 0.0f);
+                check(1.0f / 17.0f, 0.0625f);
+                check(1.0f, v);
+                check(1.0f, v);
+                e.setParam(2, 0.0f);
+                e.reset();
+                last = 0.0f;
+                check(0.0f, 0.0f); // a reset must start on the selected step
+            }
+}
+
 TEST_CASE("lofi: reset re-applies pending changes and zeroes only the current filter (FX-960)", "[fx_color][lofi]")
 {
     const auto inL = noise(8 * N, 9), inR = noise(8 * N, 10);
@@ -241,4 +284,29 @@ TEST_CASE("lofi: registration — descriptor, ParamSpecs and defaults (FX-961)",
     CHECK(std::string(buf) == "9 bit");
     reg.at("fx1.lofi.reduction").format(0.5f, buf, sizeof buf);
     CHECK(std::string(buf) == "1.4 kHz");
+}
+
+TEST_CASE("lofi: REDUCTION OFF passes every sample even mid-hold", "[fx_color][lofi]")
+{
+    for (double fs : {44100.0, 48000.0, 96000.0})
+    {
+        CAPTURE(fs);
+        LoFi e;
+        e.prepare(fs, N);
+        defaults(e);
+        e.reset();
+        const auto l = noise(N, 83), r = noise(N, 84);
+        const auto checkOff = [&] {
+            const auto y = runDirect(e, l, r, fs);
+            CHECK(e.holdStep() == 1.0f);
+            CHECK(std::equal(l.begin(), l.end(), y.begin()));
+            CHECK(std::equal(r.begin(), r.end(), y.begin() + N));
+        };
+        checkOff();
+        e.setParam(1, 0.0f);
+        const auto held = runDirect(e, l, r, fs);
+        REQUIRE(held.front() == held[N - 1]);
+        e.setParam(1, 1.0f);
+        checkOff();
+    }
 }

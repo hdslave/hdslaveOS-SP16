@@ -10,7 +10,6 @@
 #include "fx/effects/Chorus.h"
 
 #include <catch_amalgamated.hpp>
-#include <catch_amalgamated.hpp>
 
 #include <algorithm>
 #include <bit>
@@ -249,4 +248,52 @@ TEST_CASE("chorus: registration — descriptor, ParamSpecs, defaults (FX-100, FX
     CHECK(std::string(buf) == "10.0 ms");
     reg.at("fx1.chorus.phase").format(1.0f, buf, static_cast<int>(sizeof buf));
     CHECK(std::string(buf) == "180\xc2\xb0");
+}
+
+TEST_CASE("chorus: maximum depth retains the full delay history across both write clocks", "[fx_mod][chorus]")
+{
+    for (double fs : {44100.0, 48000.0, 96000.0, 192000.0})
+        for (auto mask : {kQuirkProfileSixteen, kQuirkProfileReference & ~kChorusQuirkStartMute})
+        {
+            CAPTURE(fs, mask);
+            Chorus c;
+            constexpr float knobs[6] = {0.0f, 1.0f, 0.75f, 1.0f, 0.0f, 1.0f};
+            setup(c, fs, mask, knobs);
+            const int len = c.ringLength(), blocks = 3 * len / N + 2;
+            std::vector<float> history[2] = {std::vector<float>(len), std::vector<float>(len)};
+            const auto inL = noise(blocks * N, 127), inR = noise(blocks * N, 144);
+            int w = 0;
+            for (int block = 0; block < blocks; ++block)
+            {
+                if (block == len / N)
+                    c.setParam(2, 0.0f);
+                if (block == 2 * len / N)
+                    c.retrigger();
+                alignas(16) float l[N], r[N];
+                std::copy_n(inL.data() + block * N, N, l);
+                std::copy_n(inR.data() + block * N, N, r);
+                c.process(l, r, context(fs));
+                bool matched = true;
+                for (int i = 0; i < N; ++i)
+                {
+                    history[0][w] = inL[block * N + i];
+                    history[1][w] = inR[block * N + i];
+                    for (int ch = 0; ch < 2; ++ch)
+                    {
+                        float pos = static_cast<float>(w) - (ch == 0 ? c.delayL() : c.delayR())[i];
+                        if (pos < 0.0f)
+                            pos += static_cast<float>(len);
+                        if (pos >= static_cast<float>(len))
+                            pos = 0.0f;
+                        const int j = static_cast<int>(pos);
+                        const float f = pos - static_cast<float>(j);
+                        const float expected = f * history[ch][(j + 1) % len] + (1.0f - f) * history[ch][j];
+                        matched &= std::bit_cast<unsigned>(expected) == std::bit_cast<unsigned>((ch == 0 ? l : r)[i]);
+                    }
+                    w = (w + 1) % len;
+                }
+                CAPTURE(block);
+                REQUIRE(matched);
+            }
+        }
 }

@@ -7,6 +7,9 @@
 //   fx_<id>_<slot>           the same effect through its FxProcessor in each slot kind it allows (shell included):
 //                            the 9× envelope of v1 (insert / master ≤ 8 k, Send Delay ≤ 12 k, Reverb ≤ 40 k)
 //   fx_reverb_16             16 Reverb instances (the worst case a scene can ask: not reachable, one Send slot), ref.
+//   fx_distortion_drive_sweep, fx_reverb_tail_edits  clipper or feedback filter edits on a running insert
+//   fx_chorus_phase_edits, fx_flanger_phase_edits, fx_lofi_bits_edits  live delay and bit-depth changes
+//   fx_phaser_width_edits, fx_compressor_parallel  fast all-pass sweeps and aligned look-ahead in the shell
 //   fx_delay[Bus]_<mode>_sweep  the delays with TIME turning every block, DIGITAL or TAPE (v1's, tests/bench/fx/)
 //   fx_bank_idle             the engine's FX slot bank with every slot Off (the common case)
 //   fx_bank_lock_ends        every insert of every track ends a lock on each knob in one block: the locks, the return
@@ -31,7 +34,13 @@
 #include "fx/EffectRegistryOrder.h"
 #include "fx/FxProcessor.h"
 #include "fx/Knobs.h"
+#include "fx/effects/Chorus.h"
+#include "fx/effects/Distortion.h"
+#include "fx/effects/Effects.h"
+#include "fx/effects/Flanger.h"
 #include "fx/effects/InsertDelay.h"
+#include "fx/effects/LoFi.h"
+#include "fx/effects/Reverb.h"
 #include "fx/effects/SendDelay.h"
 
 #include <algorithm>
@@ -469,6 +478,76 @@ BENCH(fx_reversereverb_sweep, 12000)
         bench::doNotOptimize(l[0]);
     });
 }
+
+// Keep the input and the tail alive, including when the controls cross the clean setting.
+template <class E> void liveKnobEdits(bench::State& state)
+{
+    constexpr bool drive = std::is_same_v<E, ::fx::Distortion>;
+    auto effect = std::make_unique<E>();
+    effect->prepare(44100.0, N);
+    if constexpr (drive)
+    {
+        effect->setParam(1, 1.0f);
+        effect->setParam(3, 1.0f);
+        effect->setParam(4, 0.5f);
+    }
+    else if constexpr (std::is_same_v<E, ::fx::LoFi>)
+        effect->setParam(1, 1.0f);
+    effect->reset();
+    Signal input;
+    const auto ctx = context();
+    alignas(16) float l[N], r[N];
+    unsigned block = 0;
+    state.run([&] {
+        const unsigned b = block % Signal::kBlocks;
+        std::memcpy(l, input.l[b], sizeof l);
+        std::memcpy(r, input.r[b], sizeof r);
+        const float value = static_cast<float>(block++ & 63u) / 63.0f;
+        if constexpr (std::is_same_v<E, ::fx::LoFi>)
+            effect->setParam(2, (block & 1u) ? 0.08f : 0.84f);
+        else
+            effect->setParam(drive ? 0 : 2, value);
+        if constexpr (std::is_same_v<E, ::fx::Reverb>)
+            effect->setParam(4, 1.0f - value);
+        effect->process(l, r, ctx);
+        bench::doNotOptimize(l[5]);
+    });
+}
+BENCH(fx_distortion_drive_sweep, 14000) { liveKnobEdits<::fx::Distortion>(state); }
+BENCH(fx_reverb_tail_edits, 40000) { liveKnobEdits<::fx::Reverb>(state); }
+BENCH(fx_chorus_phase_edits, 10000) { liveKnobEdits<::fx::Chorus>(state); }
+BENCH(fx_flanger_phase_edits, 10000) { liveKnobEdits<::fx::Flanger>(state); }
+BENCH(fx_lofi_bits_edits, 12000) { liveKnobEdits<::fx::LoFi>(state); }
+
+static void sweepOrParallelMix(bench::State& state, bool phaser)
+{
+    const auto& d = phaser ? ::fx::effects::kPhaserEffect : ::fx::effects::kCompressorEffect;
+    auto effect = d.create();
+    effect->prepare(44100.0, N);
+    Buffers b;
+    ::fx::FxShell shell;
+    shell.prepare(*effect, d.shell, 44100.0, ::fx::SlotKind::Master, b.cl, b.cr);
+    const float sweep[] = {0.0f, 1.0f, 1.0f, 1.0f, 0.7f, 1.0f};
+    const float parallel[] = {0.5f, 0.1f, 0.01f, 0.03f, 0.1f, 0.5f};
+    for (int k = 0; k < 6; ++k)
+        shell.setParam(k, phaser ? sweep[k] : parallel[k]);
+    shell.setOption(0, phaser ? 0 : 1);
+    shell.activate(false);
+    Signal input;
+    const auto ctx = context();
+    unsigned block = 0;
+    state.run([&] {
+        const unsigned i = block++ % Signal::kBlocks;
+        std::memcpy(b.l, input.l[i], sizeof b.l);
+        std::memcpy(b.r, input.r[i], sizeof b.r);
+        if (phaser)
+            shell.setParam(1, (i & 1u) ? 1.0f : 0.0f);
+        shell.process(b.l, b.r, ctx);
+        bench::doNotOptimize(b.r[5]);
+    });
+}
+BENCH(fx_phaser_width_edits, 14000) { sweepOrParallelMix(state, true); }
+BENCH(fx_compressor_parallel, 8000) { sweepOrParallelMix(state, false); }
 
 BENCH(fx_delay_digital_sweep, 6000)
 {

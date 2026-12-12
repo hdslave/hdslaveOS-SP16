@@ -35,6 +35,9 @@ public:
     virtual void setOption(int which, int value) noexcept { (void) which; (void) value; } // type1/type2 enums, sync, lookAhead
     // Exactly 64 frames, planar stereo, in place, wet only (the shell does dry/wet, gate, 10 Hz HPF).
     virtual void process(float* left, float* right, const ProcessContext&) noexcept = 0;
+    // EffectDefined only, after process(). Match the parallel dry path to the wet block's time base.
+    // The slot's bypass and other tracks keep their original timing.
+    virtual void alignDryForMix(float*, float*, bool /*active*/, bool /*usesDry*/) noexcept {}
     // Sidechain events and unfinished envelopes may require processing even when the input is silent.
     virtual bool needsSilentInput(const ProcessContext&) const noexcept { return false; }
     virtual int latencySamples() const noexcept { return 0; }     // non-zero only with look-ahead (2 ms)

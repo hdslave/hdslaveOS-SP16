@@ -11,7 +11,6 @@
 #include "fx/effects/SendDelay.h"
 
 #include <catch_amalgamated.hpp>
-#include <catch_amalgamated.hpp>
 
 #include <cmath>
 #include <cstdio>
@@ -521,4 +520,53 @@ TEST_CASE("delay: tape high frequencies decay faster on successive feedback repe
     auto bus = make<SendDelay>(48000, {{0, 0}, {1, 1}, {2, 1}, {3, 0}, {4, 0}});
     check(*ins);
     check(*bus);
+}
+
+TEST_CASE("delay: every time detent preserves nearest-even rounding", "[fx][delay][delayBus]")
+{
+    for (int span : {990, 3990})
+        for (int i = 0; i < span; ++i)
+        {
+            const float mid = (static_cast<float>(i) + 0.5f) / static_cast<float>(span);
+            for (float v : {std::nextafter(mid, 0.0f), mid, std::nextafter(mid, 1.0f)})
+            {
+                const float x = 10.0f + v * static_cast<float>(span);
+                const float actual = span == 990 ? InsertDelay::freeMs(v) : SendDelay::freeMs(v);
+                REQUIRE(actual == std::nearbyint(x));
+            }
+        }
+}
+
+TEST_CASE("delay: a digital time edit eases both ends and leaves the tap timing intact", "[fx][delay][delayBus]")
+{
+    // The two read positions see opposite DC levels during the entire fade.
+    for (double fs : {44100.0, 48000.0, 96000.0})
+    {
+        dsp::delay::Module<2> delay;
+        delay.prepare(fs, 1000.0f);
+        delay.setDelay(40.0f);
+        delay.reset(false, false);
+        const int fade = static_cast<int>(0.016 * fs);
+        const int start = static_cast<int>(fs * 0.24) / N * N;
+        float in[N], l[N], r[N];
+        const float* write[] = {in, in};
+        float* wet[] = {l, r};
+        for (int block = 0; block < start + fade + N; block += N)
+        {
+            if (block == start)
+                delay.setDelay(160.0f);
+            delay.read<true>(wet, N, false);
+            for (int i = 0; i < N; ++i)
+            {
+                in[i] = block + i < start - static_cast<int>(fs * 0.10) ? -1.0f : 1.0f;
+                if (block < start)
+                    continue;
+                const float t = std::min(1.0f, static_cast<float>(block + i - start) / static_cast<float>(fade));
+                const float expected = 1.0f - 2.0f * (t * t * (3.0f - 2.0f * t));
+                REQUIRE(std::abs(l[i] - expected) < 1.0e-6f);
+                REQUIRE(l[i] == r[i]);
+            }
+            delay.write(write, N);
+        }
+    }
 }

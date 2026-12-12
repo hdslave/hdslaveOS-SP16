@@ -140,12 +140,19 @@ void Phaser::updateRange(bool setCount) noexcept // inline in 0x10d260 (also the
 {
     APP_FX_NOFUSE
     const float width = p_[1].get();
-    const float f = frequencyHz(p_[3].get(), parity_);
-    const float hi = tanOf((f * kPiF) / fsf_);
-    hiT_ = tHi_ < hi ? tHi_ : hi;
+    // WIDTH changes only the low corner. Reuse the power and high tangent during a sweep.
+    if (! setCount || frequencyValue_ != p_[3].get() || rangeParity_ != parity_)
+    {
+        frequencyValue_ = p_[3].get();
+        rangeParity_ = parity_;
+        frequencyHz_ = frequencyHz(frequencyValue_, parity_);
+        const float hi = tanOf((frequencyHz_ * kPiF) / fsf_);
+        hiT_ = tHi_ < hi ? tHi_ : hi;
+    }
+    const float f = frequencyHz_;
     const float u = 1.0f - width;
     const float loF = f - (1.0f - u * u) * (f - 100.0f);
-    const float lo = tanOf((loF * kPiF) / fsf_);
+    const float lo = loF == f ? hiT_ : tanOf((loF * kPiF) / fsf_);
     if (setCount)
         cntA_ = rc_;
     loT_ = tLo_ > lo ? tLo_ : lo;
@@ -217,37 +224,60 @@ void Phaser::reset() noexcept // slot 27 0x10cf30 → 0x10cb78 (FX-361); the cha
     retrig_ = false;
 }
 
-void Phaser::kernelScalar(float* l, float* r, float dfb, const float* da) noexcept // 0x10cf40, per channel
+bool Phaser::transpose(int ch, float da) const noexcept
+{
+    APP_FX_NOFUSE
+    // In direct form II, y = a*x + (1-a²)*z. Rapid growth of the state multiplier
+    // can turn stored bass into a burst across all six stages. Keep the regular
+    // kernel for normal modulation (up to 5% growth within a block).
+    const float from = a_[ch], to = from + static_cast<float>(N) * da;
+    return (quirks_ & kPhaserQuirkFixedForm) == 0 && 1.0f - to * to > 1.05f * (1.0f - from * from);
+}
+
+template <bool transposed>
+float Phaser::kernelChannel(float* buf, int ch, float dfb, float da) noexcept
 {
     APP_FX_NOFUSE
     const float inv = 1.0f / (aHi_ - aLo_), diff = gLo_ - gHi_;
-    const float pole = pole_, pole1 = pole1_, aLo = aLo_, gLo = gLo_;
-    float fb = fb_;
-    float* buf[2] = {l, r};
+    float a = a_[ch], s = s_[ch], y = y_[ch], fb = fb_;
+    // At constant a the transposed delay holds (1-a²)*z. Convert at the two
+    // block boundaries so an edit never clears the filter or restarts its LFO.
+    float z[kStages];
+    for (int k = 0; k < kStages; ++k)
+        z[k] = transposed ? (1.0f - a * a) * z_[k][ch] : z_[k][ch];
     for (int i = 0; i < N; ++i)
     {
         fb = fb + dfb;
-        for (int j = 0; j < 2; ++j)
+        a = a + da;
+        s = y * pole1_ + s * pole_;
+        const float xin = buf[i];
+        float x = s * fb + xin;
+        const float g = gLo_ - ((a - aLo_) * inv) * diff;
+        for (float& state : z)
         {
-            const float t1 = y_[j] * pole1, t2 = s_[j] * pole;
-            const float a = a_[j] + da[j];
-            a_[j] = a;
-            s_[j] = t1 + t2;
-            const float xin = buf[j][i];
-            float x = s_[j] * fb + xin;
-            const float g = gLo - ((a - aLo) * inv) * diff;
-            for (auto& zk : z_)
+            if constexpr (transposed)
             {
-                const float v = x - a * zk[j];
-                x = a * v + zk[j];
-                zk[j] = v;
+                const float v = a * x + state;
+                state = x - a * v;
+                x = v;
             }
-            const float out = (xin + x) * g;
-            buf[j][i] = out;
-            y_[j] = out;
+            else
+            {
+                const float v = x - a * state;
+                x = a * v + state;
+                state = v;
+            }
         }
+        y = (xin + x) * g;
+        buf[i] = y;
     }
-    fb_ = fb;
+    const float scale = transposed ? 1.0f / (1.0f - a * a) : 1.0f;
+    for (int k = 0; k < kStages; ++k)
+        z_[k][ch] = transposed ? scale * z[k] : z[k];
+    y_[ch] = y;
+    s_[ch] = s;
+    a_[ch] = a;
+    return fb;
 }
 
 void Phaser::kernelVector(float* l, float* r, float dfb, const float* da) noexcept // 0x10cf40, L/R lanes (base::simd)
@@ -354,10 +384,18 @@ void Phaser::process(float* left, float* right, const ProcessContext& ctx) noexc
         cntF_ = rc_;
     }
     const float dfb = cntF_ > 0 ? (fbT_ - fb_) / static_cast<float>(cntF_) : 0.0f;
-    if (scalar_)
-        kernelScalar(left, right, dfb, da);
-    else
+    const bool tl = transpose(0, da[0]), tr = transpose(1, da[1]);
+    if (! scalar_ && ! tl && ! tr)
         kernelVector(left, right, dfb, da);
+    else
+    {
+        if (tl)
+            kernelChannel<true>(left, 0, dfb, da[0]);
+        else
+            kernelChannel<false>(left, 0, dfb, da[0]);
+        // Both channels start with the same feedback and advance the ramp once.
+        fb_ = tr ? kernelChannel<true>(right, 1, dfb, da[1]) : kernelChannel<false>(right, 1, dfb, da[1]);
+    }
     if (cntA_ > 0)
     {
         cntA_ -= N;

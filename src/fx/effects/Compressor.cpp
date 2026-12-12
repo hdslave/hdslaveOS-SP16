@@ -9,10 +9,12 @@
 #include "fx/FxShell.h"
 #include "dsp/Vec.h"
 #include "dsp/kernels/compressor_kernels.h"
+#include "dsp/kernels/dynamics_math.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <numbers>
 
 namespace fx::effects
 {
@@ -74,10 +76,19 @@ float expF(float x) noexcept
 {
     return static_cast<float>(std::exp(static_cast<double>(x)));
 }
-float powF(float x, float y) noexcept
+using dsp::dynamics::powF;
+
+float levelDbOf(float x) noexcept
 {
-    return static_cast<float>(std::pow(static_cast<double>(x), static_cast<double>(y)));
+    if (x >= 1.0e-30f && x < 1.0e30f)
+    {
+        const double db = dsp::dynamics::log2Normal(x) * (20.0 * std::numbers::ln2 / std::numbers::ln10);
+        if (dsp::dynamics::roundsSafely(db))
+            return static_cast<float>(db);
+    }
+    return static_cast<float>(20.0 * std::log10(static_cast<double>(x)));
 }
+
 } // namespace
 
 // ------------------------------------------------------------------------------------------------ meters (FX-1126)
@@ -167,6 +178,8 @@ void Compressor::clear() noexcept
     std::fill(laR_.begin(), laR_.end(), 0.0f);
     laPos_ = 0;
     laFade_ = 1.0f;
+    delayedBlock_ = false;
+    dryAlign_ = 0.0f;
     for (auto& m : mtr_)
         m.reset();
     updateConstants();
@@ -185,6 +198,8 @@ void Compressor::reset() noexcept // slot 27 (0xf7fb8 → 0xf7e38), then slot 26
     // last block; the shell sends the options before reset(), so the current setting is the one the next block runs).
     lookAhead_ = lookAheadParam_;
     laFade_ = lookAhead_ ? 0.0f : 1.0f;
+    delayedBlock_ = false;
+    dryAlign_ = 0.0f;
     cnt_ = 0;
     hold_ = 0;
     sum_ = 0.0;
@@ -292,29 +307,31 @@ void Compressor::detectRms(const float* l, const float* r) noexcept // slot 25 i
     double s = sum_;
     int pos = pos_;
     float* ring = ring_.data();
-    for (int i = 0; i < base::kBlockFrames; ++i)
-    {
-        float w = 0.0f;
-        if (cnt_ < win_)
-            ++cnt_;
-        else
-            w = 1.0f;
-        const float old = w * ring[pos];
-        const float a = l[i] * l[i];
-        const float b = r[i] * r[i];
-        const float x = a > b ? a : b;
-        s = s - static_cast<double>(old);
-        ring[pos] = x;
-        s = s + static_cast<double>(x);
-        const float ms = static_cast<float>(s * static_cast<double>(invWin_));
-        if (ms > mx)
+    // A detector switch invalidates only the old window. Split out the
+    // refill so the full window needs no per-frame counter or gain.
+    const int filling = std::min(win_ - cnt_, base::kBlockFrames);
+    cnt_ += filling;
+    auto accumulate = [&](int start, int end, bool full) noexcept {
+        for (int i = start; i < end; ++i)
         {
-            ramp_ = i + 1;
-            mx = ms;
+            const float a = l[i] * l[i], b = r[i] * r[i];
+            const float x = a > b ? a : b;
+            if (full)
+                s -= static_cast<double>(ring[pos]);
+            ring[pos] = x;
+            s += static_cast<double>(x);
+            const float ms = static_cast<float>(s * static_cast<double>(invWin_));
+            if (ms > mx)
+            {
+                ramp_ = i + 1;
+                mx = ms;
+            }
+            if (++pos >= win_)
+                pos = 0;
         }
-        if (++pos >= win_)
-            pos = 0;
-    }
+    };
+    accumulate(0, filling, false);
+    accumulate(filling, base::kBlockFrames, true);
     pos_ = pos;
     sum_ = s;
     const float lv = static_cast<float>(std::sqrt(static_cast<double>(mx)) * kSqrt2);
@@ -336,8 +353,7 @@ void Compressor::gainComputer() noexcept // gain_stage 0xf8c40 up to the per-sam
         ramp_ = ms44_;
     }
     const float T = thr_, invR = invRatio_, K = kneeDb_;
-    const float L =
-        peak_ == ck::kLevelFloor ? floorDb_ : static_cast<float>(20.0 * std::log10(static_cast<double>(peak_)));
+    const float L = peak_ == ck::kLevelFloor ? floorDb_ : levelDbOf(peak_);
     levelDb_ = L;
     if (K > 0.0f)
     {
@@ -455,51 +471,40 @@ void Compressor::gainComputer() noexcept // gain_stage 0xf8c40 up to the per-sam
         makeup_ = makeupTarget_;
         return;
     }
+    // The ramp and slew start at the same positive gain. With both moving
+    // toward the same target, the slower multiplier wins on every sample,
+    // including the last clamped one. Preserve each float multiplication.
+    float cur = gain_;
     if (k > 1.0f)
-        for (int i = 0; i < n; ++i)
-        {
-            g = g * k;
-            if (g > tgt)
-                g = tgt;
-            gbuf_[i] = g;
-        }
-    else
-        for (int i = 0; i < n; ++i)
-        {
-            g = g * k;
-            if (g < tgt)
-                g = tgt;
-            gbuf_[i] = g;
-        }
-    // FX-1123 step 2: the slew limits (the reference's compare order, unordered compares take neither branch)
-    float mn = 1.0f, s15 = 1.0f, cur = gain_;
-    const float a = a_, r = r_;
-    for (int i = 0; i < n; ++i)
     {
-        const float b = gbuf_[i];
-        if (cur >= b)
+        const float step = std::min(k, r_);
+        for (int i = 0; i < n; ++i)
         {
-            const float s12 = a * cur;
-            if (b > s12)
-                s15 = b;
-            else if (b <= s12)
-                s15 = s12;
+            cur = std::min(cur * step, tgt);
+            gbuf_[i] = cur;
         }
-        if (cur < b)
+    }
+    else if (k < 1.0f)
+    {
+        const float step = std::max(k, a_);
+        for (int i = 0; i < n; ++i)
         {
-            const float s14 = r * cur;
-            if (b < s14)
-                s15 = b;
-            else if (b >= s14)
-                s15 = s14;
+            cur = std::max(cur * step, tgt);
+            gbuf_[i] = cur;
         }
-        cur = s15;
-        gbuf_[i] = cur;
-        if (cur < mn)
-            mn = cur;
+    }
+    else
+    {
+        // A tiny positive change can round the multiplier to exactly one.
+        g = std::max(g, tgt);
+        for (int i = 0; i < n; ++i)
+        {
+            cur = std::min(g, r_ * cur);
+            gbuf_[i] = cur;
+        }
     }
     gain_ = cur;
-    minGain_ = mn;
+    minGain_ = std::min(1.0f, std::min(gbuf_[0], cur));
     makeup_ = makeupTarget_;
 }
 
@@ -533,25 +538,12 @@ template <bool Vec> bool Compressor::lookAhead(const float* l, const float* r) n
     const float step = lookAhead_ ? -laStep_ : laStep_;
     for (int i = 0; i < base::kBlockFrames; ++i)
     {
-        float f = step + laFade_;
-        float c;
-        laFade_ = f;
-        if (f > 1.0f)
-        {
-            laFade_ = 1.0f;
-            f = 1.0f;
-            c = 0.0f;
-        }
-        else if (f >= 0.0f)
-            c = 1.0f - f;
-        else
-        {
-            laFade_ = 0.0f;
-            f = 0.0f;
-            c = 1.0f;
-        }
+        // The phase stays linear so rapid reversals retrace the same fade.
+        // Zero slope at both ends avoids a tick between out-of-phase taps.
+        laFade_ = std::clamp(laFade_ + step, 0.0f, 1.0f);
+        const float f = linearLookAhead_ ? laFade_ : laFade_ * laFade_ * (3.0f - 2.0f * laFade_);
         fbuf_[i] = f;
-        cbuf_[i] = c;
+        cbuf_[i] = 1.0f - f;
     }
     if constexpr (Vec)
     {
@@ -570,13 +562,15 @@ template <bool Vec> void Compressor::run(float* left, float* right) noexcept
         updateConstants();
     lookAhead_ = lookAheadParam_;
     const bool delayed = lookAhead<Vec>(left, right);
+    delayedBlock_ = delayed;
     const float* pl = delayed ? aL_ : left;
     const float* pr = delayed ? aR_ : right;
     float inL, inR;
-    inL = dsp::vec::peakAbs(left, base::kBlockFrames); // one form (base::simd; exact either way)
-    inR = dsp::vec::peakAbs(right, base::kBlockFrames);
-    mtr_[0].update(inL);
-    mtr_[1].update(inR);
+    if (! Vec || detect_ == 1)
+    {
+        inL = dsp::vec::peakAbs(left, base::kBlockFrames);
+        inR = dsp::vec::peakAbs(right, base::kBlockFrames);
+    }
     if (detect_ == 1)
         detectRms(left, right);
     else
@@ -586,24 +580,75 @@ template <bool Vec> void Compressor::run(float* left, float* right) noexcept
         cnt_ = 0;
         int pos = 1;
         if constexpr (Vec)
-            peak_ = ck::vec::peakDetect(left, right, base::kBlockFrames, pos);
+            peak_ = ck::vec::peakDetect(left, right, base::kBlockFrames, pos, inL, inR);
         else
             peak_ = ck::scalar::peakDetect(left, right, base::kBlockFrames, pos);
         ramp_ = pos;
     }
+    mtr_[0].update(inL);
+    mtr_[1].update(inR);
     gainComputer();
     float outL, outR;
     if constexpr (Vec)
-        ck::vec::applyGain(gbuf_, pl, pr, left, right, base::kBlockFrames);
+    {
+        using base::simd::F32x4;
+        static_assert(base::kBlockFrames % 4 == 0);
+        auto peakL = F32x4::zero(), peakR = F32x4::zero();
+        for (int i = 0; i < base::kBlockFrames; i += 4)
+        {
+            const auto g = F32x4::load(gbuf_ + i);
+            const auto l = g * F32x4::load(pl + i), r = F32x4::load(pr + i) * g;
+            l.store(left + i);
+            r.store(right + i);
+            peakL = max(peakL, abs(l));
+            peakR = max(peakR, abs(r));
+        }
+        outL = horizontalMax(peakL);
+        outR = horizontalMax(peakR);
+    }
     else
+    {
         ck::scalar::applyGain(gbuf_, pl, pr, left, right, base::kBlockFrames);
-    outL = dsp::vec::peakAbs(left, base::kBlockFrames);
-    outR = dsp::vec::peakAbs(right, base::kBlockFrames);
+        outL = dsp::vec::peakAbs(left, base::kBlockFrames);
+        outR = dsp::vec::peakAbs(right, base::kBlockFrames);
+    }
     mtr_[2].update(outL);
     mtr_[3].update(outR);
     // slot 26 (update_mix): dry = F(1 − v), wet = F(v · makeup)
     dry_ = 1.0f - p_[5];
     wet_ = p_[5] * makeup_;
+}
+
+void Compressor::alignDryForMix(float* left, float* right, bool active, bool usesDry) noexcept
+{
+    APP_FX_NOFUSE
+    // aL_/aR_ already contain the exact pre-gain signal, including any look-ahead crossfade.
+    // Follow the shell fade when entering or leaving the slot so its direct path stays continuous.
+    const float target = active ? 1.0f : 0.0f;
+    if (! delayedBlock_ || immediateDry_ || ! usesDry)
+    {
+        dryAlign_ = target;
+        return;
+    }
+    if (dryAlign_ == target)
+    {
+        if (active)
+        {
+            dsp::vec::copy(left, aL_, base::kBlockFrames);
+            dsp::vec::copy(right, aR_, base::kBlockFrames);
+        }
+        return;
+    }
+    float t = dryAlign_;
+    // At MIX 0 the shell can finish a stop in this very block.
+    const float step = active ? laStep_ : 1.0f / base::kBlockFrames;
+    for (int i = 0; i < base::kBlockFrames; ++i)
+    {
+        left[i] += t * (aL_[i] - left[i]);
+        right[i] += t * (aR_[i] - right[i]);
+        t = active ? std::min(1.0f, t + step) : std::max(0.0f, t - step);
+    }
+    dryAlign_ = t;
 }
 
 void Compressor::processScalar(float* left, float* right) noexcept

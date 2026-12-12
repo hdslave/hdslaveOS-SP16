@@ -18,6 +18,7 @@
 // buffers and keeps the write index, the LFO phase and g_out; kClearState rebuilds the kernel as constructed.
 //
 // Quirk profile (FX-052; the Reference profile sets every bit, read at the next reset()):
+//   kChorusQuirkStepDelay   Apply live WIDTH, PHASE and DELAY immediately. Sixteen glides over 32 ms.
 //   kChorusQuirkStartMute   FX-180: g_out = 0 until the ring has wrapped once, then the 0.0033·fs ramp. Sixteen: 1.
 //   kChorusQuirkPhase380    FX-181: phase degrees / 380 (max 170.5°). Sixteen: / 360.
 //   kChorusQuirkFixed44k    FX-182 (+ FX-1380): kernel and oscillator built at 44,100 Hz, the oscillator period from
@@ -25,11 +26,9 @@
 //   kChorusQuirkChangeTrap  (our bit; research F026): the constructor's RATE "last" value 0.5 makes a first RATE of 0.5
 //                           a no-op (the kernel's 0.1 Hz stays). Sixteen: the first block always applies the rate.
 //
-// NEON: the ring writes stay scalar; per 4 samples the 4 read positions, the integer
-// taps and the fractions are vectors, the 8 taps are gathered with lane loads and interpolated in vectors (the
-// scalar reference keeps the model's per-sample branches; same results: every lane step is the same IEEE operation —
-// the 4-sample write-ahead is invisible because a read never reaches the next write position, d >= 0.2 after the
-// first sample and > ulp(w) on the first). Budget 10k cycles / 64-frame block on the A9 (tests/bench/fx/chorus.cpp).
+// Keep the reference's 100 ms write clock for start-up and float interpolation, but store
+// only the audible history. WIDTH × DELAY reaches 10 ms. One extra block covers vector writes,
+// interpolation and glide rounding. Each channel mirrors sample zero after the last slot.
 #pragma once
 
 #include "base/Limits.h"
@@ -47,6 +46,7 @@ constexpr std::uint32_t kChorusQuirkStartMute = 1u << 0;  // FX-180
 constexpr std::uint32_t kChorusQuirkPhase380 = 1u << 1;   // FX-181
 constexpr std::uint32_t kChorusQuirkFixed44k = 1u << 2;   // FX-182 / FX-1380
 constexpr std::uint32_t kChorusQuirkChangeTrap = 1u << 3; // research F026 (our quirk bit)
+constexpr std::uint32_t kChorusQuirkStepDelay = 1u << 4;
 
 inline constexpr std::string_view kChorusOptions[] = {"fx.chorus.sync"};
 
@@ -58,7 +58,7 @@ public:
         kOptSync = 0
     };
 
-    void prepare(double sampleRate, int maxBlock) override; // rings int(fs/10) + 64 per channel (and at 44.1 kHz)
+    void prepare(double sampleRate, int maxBlock) override;
     void reset() noexcept override;                          // FX-161
     void setParam(int index, float value01) noexcept override;
     void setOption(int which, int value) noexcept override; // kOptSync, kRetrigger, kClearState
@@ -93,9 +93,10 @@ private:
     double fs_ = 44100.0;
     std::uint32_t quirks_ = 0, built_ = 0; // the profile at the last build()
     int kfs_ = 44100, ln_ = 0, w_ = 0;
-    std::vector<float> ring_; // two rings of capacity cap_ (L at 0, R at cap_), allocated in prepare()
-    int cap_ = 0;
+    std::vector<float> ring_;
+    int size_ = 0, write_ = 0; // physical ring length and block-aligned cursor
     ModOscillator osc_;
+    ModOscillator::DelayGlide glide_;
     float rate_ = 0.1f, depth_ = 100.0f, phase_ = 0.0f, scale_ = 1.0f;
     float g_ = 0.0f, target_ = 0.0f, step_ = 0.0f, coef_ = 0.0f, tol_ = 0.0f;
     bool full_ = false, resetFlag_ = true, retrig_ = false, fresh_ = true, scalar_ = false;

@@ -4,7 +4,7 @@
 #include "base/Limits.h"
 #include "fx/effects/Distortion.h"
 
-#include "base/simd/F32x2.h"
+#include "base/simd/StereoPair.h"
 #include "base/simd/F32x4.h"
 
 #include "fx/EffectRegistryOrder.h"
@@ -12,6 +12,7 @@
 #include "fx/FxShell.h"
 #include "dsp/Numerics.h"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 
@@ -41,6 +42,35 @@ float freqOf(float v) noexcept // slot 14 indices 1..3: f32(20 · pow(10, f32(3v
     APP_FX_NOFUSE
     const float e = v * 3.0f;
     return static_cast<float>(20.0 * std::pow(10.0, static_cast<double>(e)));
+}
+
+using base::simd::F32x4;
+
+F32x4 pointClip(F32x4 x, F32x4 blend) noexcept
+{
+    APP_FX_NOFUSE
+    const F32x4 one = F32x4::splat(1.0f);
+    const F32x4 u = clamp(x, F32x4::splat(-1.0f), one);
+    const F32x4 c = u * (u * u);
+    const F32x4 s = c * -0.5f + u * 1.5f;
+    const F32x4 t = one - abs(s);
+    const F32x4 w = blend * (t * (t * t));
+    return (w * c + (one - w) * s) * k07;
+}
+
+float pointClip(float x, float blend) noexcept { return Distortion::shape(x, 1.0f, blend); }
+
+template <class T> T clipFour(T x, T step, T blend) noexcept
+{
+    APP_FX_NOFUSE
+    // Four equally spaced evaluations of the same curve along the input slope. Average before
+    // returning to the base rate. No extra filter history or whole-sample delay on the wet path.
+    x = x + step * 0.25f; // a 1/16-sample lead at full width compensates some treble loss
+    const T a = pointClip(x, blend);
+    const T b = pointClip(x - step, blend);
+    const T c = pointClip(x - step * 2.0f, blend);
+    const T d = pointClip(x - step * 3.0f, blend);
+    return ((a + b) + (c + d)) * 0.25f;
 }
 } // namespace
 
@@ -77,6 +107,7 @@ void Distortion::initKernel(int fs) noexcept // 0xfa36c
     pre_.b = 1.0f - pre_.a;
     for (OnePole* f : {&out_, &hp_, &pre_})
         f->z[0] = f->z[1] = 0.0f;
+    history_[0] = history_[1] = 0.0f;
     pDrive_ = 0.0f;
     out_.p = kFMax;
     hp_.p = kFMin;
@@ -254,14 +285,10 @@ void Distortion::highPass(float* l, float* r) noexcept
     {
         using base::simd::F32x2;
         F32x2 z = F32x2::load(hp_.z);
-        for (int i = 0; i < n; ++i)
-        {
-            const F32x2 x = F32x2::set(l[i], r[i]);
+        base::simd::processStereoPairs(l, r, n, [&](F32x2 x) noexcept {
             z = x * b + z * a;
-            const F32x2 y = x - z;
-            l[i] = y.lo();
-            r[i] = y.hi();
-        }
+            return x - z;
+        });
         z.store(hp_.z);
         return;
     }
@@ -306,12 +333,10 @@ void Distortion::lowPass(OnePole& f, float* l, float* r) noexcept
     {
         using base::simd::F32x2;
         F32x2 y = F32x2::load(f.z);
-        for (int i = 0; i < n; ++i)
-        {
-            y = F32x2::set(l[i], r[i]) * b + y * a;
-            l[i] = y.lo();
-            r[i] = y.hi();
-        }
+        base::simd::processStereoPairs(l, r, n, [&](F32x2 x) noexcept {
+            y = x * b + y * a;
+            return y;
+        });
         y.store(f.z);
         return;
     }
@@ -337,10 +362,17 @@ void Distortion::autoGainStage(float* l, float* r) noexcept // FX-1021, scalar a
     const int reload = reload_;
     if (hi == 0.0f && g == 1.0f) // Dynamics 0 (off): m >= 0 every sample, g·dec clamps back to 1, L·1 = L
     {
-        bool finite = true;
-        for (int i = 0; i < n && finite; ++i)
-            finite = l[i] == l[i] && r[i] == r[i];
-        if (finite)
+        // The scalar path treats NaNs specially. Only a NaN has magnitude
+        // bits above +infinity, including when a channel has a negative sign.
+        const auto inf = base::simd::I32x4::splat(0x7f800000);
+        auto nan = base::simd::M32x4{};
+        static_assert(n % 4 == 0);
+        for (int i = 0; i < n; i += 4)
+        {
+            nan = nan | greaterThan(bitsOf(abs(F32x4::load(l + i))), inf);
+            nan = nan | greaterThan(bitsOf(abs(F32x4::load(r + i))), inf);
+        }
+        if (! any(nan))
         {
             hold_ = reload;
             return;
@@ -377,11 +409,51 @@ void Distortion::autoGainStage(float* l, float* r) noexcept // FX-1021, scalar a
     hold_ = hold;
 }
 
-void Distortion::clipStage(float* x) noexcept
+void Distortion::clipStage(float* x, float& previous) noexcept
 {
     APP_FX_NOFUSE
     constexpr int n = base::kBlockFrames;
     const float d = drive_, bl = blend_;
+    const float last = previous;
+    previous = x[n - 1];
+    if ((quirks_ & kDistQuirkPointClip) == 0 && (bl > 0.0f || blendCur_ > 0.0f))
+    {
+        // Gradually widen the sampling interval from zero to one quarter sample over 0–8 dB.
+        // This preserves the clean setting and keeps the transition continuous during automation.
+        const float dd = (d - driveCur_) / static_cast<float>(n), db = (bl - blendCur_) / static_cast<float>(n);
+        if (! scalar_)
+        {
+            // Work backwards so the previous sample is still available in place.
+            static_assert(n % 4 == 0);
+            const F32x4 offset = F32x4::set(0.0f, 1.0f, 2.0f, 3.0f);
+            const bool moving = d != driveCur_ || bl != blendCur_;
+            const auto fixedWidth = F32x4::splat(std::min(bl * 0.625f, 0.25f));
+            for (int i = n - 4; i >= 0; i -= 4)
+            {
+                const auto index = offset + F32x4::splat(static_cast<float>(i));
+                const auto dc = moving ? F32x4::splat(driveCur_) + index * dd : F32x4::splat(d);
+                const auto bc = moving ? F32x4::splat(blendCur_) + index * db : F32x4::splat(bl);
+                const auto width = moving ? clamp(bc * 0.625f, F32x4::zero(), F32x4::splat(0.25f)) : fixedWidth;
+                const auto prev = i ? F32x4::load(x + i - 1) : F32x4::set(last, x[0], x[1], x[2]);
+                const auto v = F32x4::load(x + i);
+                clipFour(v * dc, (v - prev) * dc * width, bc).store(x + i);
+            }
+        }
+        else
+        {
+            float prev = last;
+            for (int i = 0; i < n; ++i)
+            {
+                const float dc = driveCur_ + static_cast<float>(i) * dd;
+                const float bc = blendCur_ + static_cast<float>(i) * db;
+                const float v = x[i];
+                const float step = (v - prev) * dc * std::min(bc * 0.625f, 0.25f);
+                x[i] = clipFour(v * dc, step, bc);
+                prev = v;
+            }
+        }
+        return;
+    }
     if (driveCur_ != d || blendCur_ != bl)
     {
         float dc = driveCur_, bc = blendCur_;
@@ -396,18 +468,8 @@ void Distortion::clipStage(float* x) noexcept
     }
     if (! scalar_) // four lanes (base::simd), bit-equal to shape()
     {
-        using base::simd::F32x4;
-        const F32x4 one = F32x4::splat(1.0f), mone = F32x4::splat(-1.0f), zero = F32x4::zero();
         for (int i = 0; i < n; i += 4)
-        {
-            const F32x4 u = clamp(F32x4::load(x + i) * d, mone, one);
-            const F32x4 c = u * (u * u);
-            const F32x4 sv = c * -0.5f + u * 1.5f;
-            F32x4 t = select(lessThan(sv, zero), sv + one, one - sv);
-            t = t * (t * t);
-            const F32x4 w = t * bl;
-            ((w * c + (one - w) * sv) * k07).store(x + i);
-        }
+            pointClip(F32x4::load(x + i) * d, F32x4::splat(bl)).store(x + i);
         return;
     }
     for (int i = 0; i < n; ++i)
@@ -418,11 +480,27 @@ void Distortion::process(float* left, float* right, const ProcessContext&) noexc
 {
     if (quirks_ == kQuirkProfileReference)
         snapControls(); // preserve the documented reference behaviour exactly
-    highPass(left, right);
-    lowPass(pre_, left, right);
+    if (! scalar_ && hp_.aCur == hp_.a && hp_.bCur == hp_.b && pre_.aCur == pre_.a && pre_.bCur == pre_.b)
+    {
+        // Carry both settled input filters through the same stereo load and store.
+        using base::simd::F32x2;
+        auto low = F32x2::load(hp_.z), band = F32x2::load(pre_.z);
+        base::simd::processStereoPairs(left, right, base::kBlockFrames, [&](F32x2 x) noexcept {
+            low = x * hp_.b + low * hp_.a;
+            band = (x - low) * pre_.b + band * pre_.a;
+            return band;
+        });
+        low.store(hp_.z);
+        band.store(pre_.z);
+    }
+    else
+    {
+        highPass(left, right);
+        lowPass(pre_, left, right);
+    }
     autoGainStage(left, right);
-    clipStage(left);
-    clipStage(right);
+    clipStage(left, history_[0]);
+    clipStage(right, history_[1]);
     driveCur_ = drive_;
     blendCur_ = blend_;
     lowPass(out_, left, right);

@@ -115,6 +115,7 @@ private:
 
     double fs_ = 44100.0;
     std::uint32_t quirks_ = 0;
+    bool paramsPending_ = true;
     bool pristine_ = true;
     bool userSet_[8]{};
     dsp::filt::RefParam p_[8]{};
@@ -130,6 +131,7 @@ private:
     int maxSteps_ = 0;
     bool flag40_ = false, dirty41_ = false, glide42_ = false;
     float g44_ = 64.0f, up48_ = 1.0f, dn4c_ = 1.0f;
+    float invLogF_ = 0.0f, invLogQ_ = 0.0f; // updated with the glide multipliers
     float qUp_ = 1.0f, qDn_ = 1.0f; // 50^(1/100) and its inverse (the static initialiser's globals)
     dsp::filt::RefGainRamp gain_{};
 };

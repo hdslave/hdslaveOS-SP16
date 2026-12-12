@@ -1,6 +1,6 @@
 #include "dsp/Filters.h"
 
-#include "base/simd/F32x2.h"
+#include "base/simd/StereoPair.h"
 
 #include <cmath>
 
@@ -77,16 +77,18 @@ void Hpf1::processScalar(float* l, float* r, int n) noexcept
 void Hpf1::process(float* l, float* r, int n) noexcept
 {
     using base::simd::F32x2;
+    // b1 = -b0. Reuse each rounded input product on the next frame.
+    // Keep the unscaled history so cutoff changes use the new coefficients.
     F32x2 v1 = F32x2::load(v1_), y1 = F32x2::load(y1_);
-    for (int j = 0; j < n; ++j)
-    {
-        const F32x2 v = F32x2::set(l[j], r[j]);
-        const F32x2 o = (v * b0_ + v1 * b1_) - y1 * a1_;
-        l[j] = o.lo();
-        r[j] = o.hi();
+    const F32x2 b0 = F32x2::splat(b0_), a1 = F32x2::splat(a1_);
+    F32x2 prev = v1 * b0;
+    base::simd::processStereoPairs(l, r, n, [&](F32x2 v) noexcept {
+        const F32x2 cur = v * b0;
+        y1 = (cur - prev) - y1 * a1;
         v1 = v;
-        y1 = o;
-    }
+        prev = cur;
+        return y1;
+    });
     v1.store(v1_);
     y1.store(y1_);
 }

@@ -305,11 +305,18 @@ void FxProcessor::swap() noexcept // _FxProcessor._swap
         trim();
 }
 
-void FxProcessor::run(float* l, float* r, const ProcessContext& ctx) noexcept // _FxProcessor._run
+void FxProcessor::run(float* l, float* r, ProcessContext& ctx) noexcept // _FxProcessor._run
 {
     if (cur_ < 0)
         return;
-    shells_[static_cast<std::size_t>(cur_)].process(l, r, ctx);
+    // Check after swap so a newly activated DUCKER sees the hit in its first block.
+    const auto type = static_cast<std::size_t>(cur_);
+    if (kind_ != SlotKind::Insert && ! types_[type]->busTriggers)
+    {
+        ctx.triggerMask = 0;
+        ctx.triggerOffset.fill(-1);
+    }
+    shells_[type].process(l, r, ctx);
 }
 
 void FxProcessor::killStep() noexcept
@@ -369,7 +376,8 @@ bool FxProcessor::process(float* l, float* r, const ProcessContext& ctx) noexcep
 {
     if (idle_)
         return kind_ != SlotKind::Send;
-    const bool quietIn = sleepEnabled_ && kind_ != SlotKind::Master &&
+    // One loud sample rules out sleep. Keep the full stereo check for quiet onsets.
+    const bool quietIn = sleepEnabled_ && kind_ != SlotKind::Master && std::abs(l[0]) <= kSleepInput &&
                          dsp::vec::peakAbs(l, base::kBlockFrames) <= kSleepInput &&
                          dsp::vec::peakAbs(r, base::kBlockFrames) <= kSleepInput && ! needsSilentInput(ctx);
     if (asleep_)
@@ -388,11 +396,6 @@ bool FxProcessor::process(float* l, float* r, const ProcessContext& ctx) noexcep
     }
     ProcessContext c = ctx;
     c.bpm = clampTempo(ctx.bpm);   // FX-049
-    if (kind_ != SlotKind::Insert) // FX-050: no triggers on the bus slots
-    {
-        c.triggerMask = 0;
-        c.triggerOffset.fill(-1);
-    }
     // Bypassed (or crossfading) the slot's output is the dry signal, so the effect's own output is measured here: a
     // bypassed slot sleeps only once its effect has gone quiet too, so un-bypassing it later sounds as it would have.
     bool wetQuiet = true;

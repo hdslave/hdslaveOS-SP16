@@ -9,7 +9,6 @@
 #include "fx/effects/Flanger.h"
 
 #include <catch_amalgamated.hpp>
-#include <catch_amalgamated.hpp>
 
 #include <algorithm>
 #include <bit>
@@ -114,7 +113,7 @@ TEST_CASE("flanger: the delay-dependent gain has a strict 48-sample knee (FX-223
     CHECK(Flanger::delayGain(300.0f) == 1.0f);
 }
 
-TEST_CASE("flanger: no start-up mute, rates, feedback law, reset keeps y_prev and the feedback (FX-260…262)",
+TEST_CASE("flanger: no start-up mute, rates, feedback law, reset keeps the feedback amount (FX-260…262)",
           "[fx_mod][flanger]")
 {
     const float k[6] = {19.0f / 99.0f, 1.0f, 0.0f, 0.5f, 0.99f, 1.0f};
@@ -184,4 +183,94 @@ TEST_CASE("flanger: registration — descriptor, ParamSpecs, defaults (FX-200, F
     CHECK(std::string(buf) == "7.0 ms");
     reg.at("fx1.flanger.feedback").format(1.0f, buf, static_cast<int>(sizeof buf));
     CHECK(std::string(buf) == "99 %");
+}
+
+TEST_CASE("flanger: reset silences the last feedback sample outside the reference profile", "[fx_mod][flanger]")
+{
+    const float k[6] = {0.5f, 0.0f, 0.0f, 0.5f, 1.0f, 1.0f};
+    for (auto profile : {kQuirkProfileSixteen, kQuirkProfileReference})
+    {
+        Flanger f;
+        setup(f, 44100.0, profile, k);
+        alignas(16) float l[N]{}, r[N]{};
+        l[N - 1] = 1.0f;
+        r[N - 1] = -1.0f;
+        f.process(l, r, context(44100.0));
+        f.reset();
+        std::fill_n(l, N, 0.0f);
+        std::fill_n(r, N, 0.0f);
+        f.process(l, r, context(44100.0));
+        if (profile == kQuirkProfileReference)
+        {
+            CHECK(l[0] > 0.2f);
+            CHECK(r[0] == -l[0]);
+        }
+        else
+        {
+            CHECK(std::all_of(l, l + N, [](float v) { return v == 0.0f; }));
+            CHECK(std::all_of(r, r + N, [](float v) { return v == 0.0f; }));
+        }
+    }
+}
+
+TEST_CASE("flanger smooths feedback edits without changing the initial sound or the reference step",
+          "[fx_mod][flanger]")
+{
+    const float k[6] = {0.2f, 0.0f, 0.0f, 0.0f, 0.93f, 1.0f};
+    for (double fs : {44100.0, 48000.0, 96000.0})
+    {
+        auto render = [&](std::uint32_t profile, bool repeat) {
+            Flanger f;
+            setup(f, fs, profile, k);
+            const std::vector<float> input(44 * N, 0.05f);
+            return runDirect(f, input, input, fs, 120.0, [&](int block, ProcessContext&) {
+                if (block == 32 || (repeat && block > 32))
+                    f.setParam(4, 0.0f);
+            });
+        };
+        const auto smooth = render(0, false), instant = render(kFlangerQuirkStepFeedback, false);
+        constexpr int start = 2 * 32 * N;
+        CHECK(sameBits(smooth.data(), instant.data(), start));
+        CHECK(sameBits(smooth, render(0, true)));
+        CHECK(smooth[start] == smooth[start - N - 1]);
+        CHECK(instant[start] < 0.5f * smooth[start]);
+        CHECK(sameBits(smooth.data() + 42 * 2 * N, instant.data() + 42 * 2 * N, 4 * N));
+        for (int block = 32; block < 44; ++block)
+        {
+            const float* l = smooth.data() + block * 2 * N;
+            CHECK(sameBits(l, l + N, N));
+            for (int i = 0; i < N; ++i)
+                REQUIRE(std::abs(l[i] - l[i == 0 ? -N - 1 : i - 1]) < 0.015f);
+        }
+    }
+}
+
+TEST_CASE("flanger keeps a live feedback retarget continuous and clears the ramp on reset", "[fx_mod][flanger]")
+{
+    const float k[6] = {0.25f, 0.0f, 0.0f, 0.5f, 0.6f, 1.0f};
+    Flanger a, b;
+    for (auto* f : {&a, &b})
+    {
+        setup(*f, 48000.0, kQuirkProfileSixteen, k);
+        alignas(16) float l[N], r[N];
+        for (int block = 0; block < 12; ++block)
+        {
+            if (block == 11)
+                f->setParam(4, 0.0f);
+            std::fill_n(l, N, 0.05f);
+            std::fill_n(r, N, -0.05f);
+            f->process(l, r, context(48000.0));
+        }
+    }
+    const std::vector<float> input(N, 0.05f);
+    a.setParam(4, 1.0f);
+    const auto edited = runDirect(a, input, input, 48000.0);
+    const auto held = runDirect(b, input, input, 48000.0);
+    CHECK(edited[0] == held[0]);
+    CHECK(edited[N] == held[N]);
+    CHECK(edited[N - 1] > held[N - 1]);
+    b.setParam(4, 1.0f);
+    a.reset();
+    b.reset();
+    CHECK(sameBits(runDirect(a, input, input, 48000.0), runDirect(b, input, input, 48000.0)));
 }

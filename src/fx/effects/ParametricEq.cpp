@@ -67,8 +67,10 @@ void ParametricEq::clear() noexcept
     // the static initialiser 0x13aa8: powf(10, 0.012) = 1000^(1/250) and powf(10, 0.02), and their inverses
     mF_ = dsp::fdlibm::powf(10.0f, 0.012f);
     mFi_ = 1.0f / mF_;
+    invLogF_ = 1.0f / dsp::fdlibm::log10f(mF_);
     mQ_ = dsp::fdlibm::powf(10.0f, 0.02f);
     mQi_ = 1.0f / mQ_;
+    invLogQ_ = 1.0f / dsp::fdlibm::log10f(mQ_);
     const int ifs = static_cast<int>(fs_);
     for (auto& b : bands_)
     {
@@ -109,6 +111,7 @@ void ParametricEq::clear() noexcept
 
 void ParametricEq::armQuirks() noexcept // see MultiModeFilter::armQuirks (FX-056)
 {
+    paramsPending_ = true;
     const bool trap = (quirks_ & kQuirkChangeTrap) != 0;
     for (int i = 0; i < 8; ++i)
     {
@@ -138,6 +141,7 @@ void ParametricEq::setParam(int index, float value01) noexcept
         return;
     p_[index].set(value01);
     userSet_[index] = true;
+    paramsPending_ = true;
 }
 
 void ParametricEq::setOption(int which, int value) noexcept
@@ -146,6 +150,7 @@ void ParametricEq::setOption(int which, int value) noexcept
     {
         p_[6 + which].setChoice(4 - clampType(value)); // UI-order enum → the reference's band type
         userSet_[6 + which] = true;
+        paramsPending_ = true;
     }
     else if (which == kOptParityMaths)
         parityMaths_ = value != 0;
@@ -173,6 +178,11 @@ void ParametricEq::reset() noexcept
 // 0x10a4f0: B1F, B1G, B1Q, B2F, B2G, B2Q, TYPE1, TYPE2 (the setters inline)
 void ParametricEq::applyParams() noexcept
 {
+    // Every changed() below is consumed in this call. Filter glides and gates
+    // keep running independently of new parameter posts.
+    if (! paramsPending_)
+        return;
+    paramsPending_ = false;
     for (int bi = 0; bi < 2; ++bi)
     {
         Band& b = bands_[bi];
@@ -249,9 +259,9 @@ void ParametricEq::rampSetup(Band& b) noexcept
     using dsp::fdlibm::log10f;
     if (b.dirty62)
     {
-        b.fsteps = static_cast<int>(dsp::absf((1.0f / log10f(mF_)) * log10f(b.ft / b.fc))) + 1;
+        b.fsteps = static_cast<int>(dsp::absf(invLogF_ * log10f(b.ft / b.fc))) + 1;
         b.fmult = b.ft > b.fc ? mF_ : mFi_;
-        b.qsteps = static_cast<int>(dsp::absf((1.0f / log10f(mQ_)) * log10f(b.qt / b.qc))) + 1;
+        b.qsteps = static_cast<int>(dsp::absf(invLogQ_ * log10f(b.qt / b.qc))) + 1;
         b.qmult = b.qt > b.qc ? mQ_ : mQi_;
         b.next = 44.1f;
         b.dirty62 = false;

@@ -4,9 +4,9 @@
 // tests/golden/delayBus matches it through the shell with exact integer delay positions.
 //
 //   per 64-frame block:  BPM from ProcessContext → change detection on SYNC, BPM, TIME only (FX-760); feedback,
-//                        hi cut, lo cut, spread and mix re-read every block
+//                        hi cut, lo cut and spread updated on edits
 //                        → two mono lines with one shared integer D (rings trunc(4 s·fs) + 2500, FX-720), each read
-//                          through its own 147-sample gate (time change: fade out, jump, fade in, FX-724)
+//                          through the shared 147-sample gate (time change: fade out, jump, fade in, FX-724)
 //                        → spread matrix L' = d·yL + x·yR, R' = d·yR + x·yL (d → 1 − s, x → s, 147-sample ramps,
 //                          FX-721)
 //                        → HiCut LP (2–20 kHz) → LowCut HP (1–1000 Hz, 5 Hz floor), stepped first-order (FX-722)
@@ -60,8 +60,8 @@ public:
     void processScalar(float* left, float* right, float bpm) noexcept;
     void processVector(float* left, float* right, float bpm) noexcept; // what process() runs (base::simd)
 
-    int delaySamples() const noexcept { return modL_.delaySamples(); }
-    float delayMs() const noexcept { return modL_.ms(); }
+    int delaySamples() const noexcept { return mod_.delaySamples(); }
+    float delayMs() const noexcept { return mod_.ms(); }
     double hiCutHz() const noexcept { return hiCut_.cutoff(); }
     double loCutHz() const noexcept { return loCut_.cutoff(); }
     std::size_t bytes() const noexcept { return bytes_; }
@@ -82,17 +82,16 @@ private:
     dsp::delay::Toggle sync_;
     dsp::delay::TapeColour colour_;
     dsp::delay::Param bpm_;
-    float baseTL_ = 1.0f, baseTR_ = 1.0f, baseGL_ = 0.0f, baseGR_ = 0.0f; // DelayEchoBase's own parameters
+    float baseTime_ = 1.0f, baseGain_ = 0.0f; // DelayEchoBase's own parameters
     int syncV_ = 0;
     float bpmV_ = 120.0f, timeV_ = 0.5f;
-    bool dirty_ = false;
-    dsp::delay::Module<1> modL_, modR_;
-    dsp::SmoothFloat fbL_, fbR_, direct_, cross_;
+    bool pendingParams_ = true, pendingTone_ = true;
+    dsp::delay::Module<2> mod_;
+    dsp::SmoothFloat fb_, direct_, cross_;
     dsp::delay::SteppedIir1 hiCut_, loCut_;
     std::uint32_t quirks_ = 0;
     bool warmUp_ = false;
     std::size_t bytes_ = 0;
-    alignas(16) float s0_[base::kBlockFrames]{}, s1_[base::kBlockFrames]{}, s2_[base::kBlockFrames]{}, s3_[base::kBlockFrames]{},
-        s4_[base::kBlockFrames]{}, s5_[base::kBlockFrames]{};
+    alignas(16) float s0_[base::kBlockFrames]{}, s1_[base::kBlockFrames]{}, s2_[base::kBlockFrames]{}, s3_[base::kBlockFrames]{};
 };
 } // namespace fx

@@ -6,7 +6,7 @@
 //
 // Per 64-frame block (in place, wet only; the shell mixes dry 1 − v and wet v·makeup, FX-1124, EffectDefined law):
 //   1. look-ahead line (Send/Master, and Insert with FX-1163): an 88-sample (2 ms at 44.1 kHz) delay per channel and a
-//      1/147-per-sample linear crossfade towards the delayed signal while Look-ahead is on (FX-1125)
+//      1/147-per-sample phase step towards the delayed signal while Look-ahead is on (FX-1125)
 //   2. input meters (FX-1126, display only)
 //   3. detector on the UNDELAYED input: peak max(|L|, |R|), or RMS over a 3 ms ring of max(L², R²) summed in double
 //      (the page defines double here), √2·√max mean; floor 1e-8; 1-based position of the maximum
@@ -27,6 +27,9 @@
 // Quirks (FX-052/053): FX-1180 (Insert late start) is the shell's skip/clamp (ShellPolicy skipWhenSilent/clampOutput,
 // kQuirkShellSkipClamp); kQuirkHoldInit reproduces FX-1183 (the hold length starts at 0; not audible: the hold only
 // counts after an attack, which sets it). FX-1181 is a model/import matter (FX-082), FX-1182 is unreachable (FX-057).
+// kQuirkImmediateDry mixes the undelayed input with the delayed wet path. Sixteen uses the same
+// look-ahead tap for both, including during a change of the look-ahead option.
+// kQuirkLinearLookAhead keeps the linear switch. Sixteen eases both ends over the same time.
 #pragma once
 
 #include "base/Limits.h"
@@ -63,6 +66,8 @@ public:
         kTelMinGain = 4 // the block's minimum gain, linear
     };
     static constexpr std::uint32_t kQuirkHoldInit = 1u << 0; // FX-1183 (per-effect bit of the quirk mask)
+    static constexpr std::uint32_t kQuirkImmediateDry = 1u << 1;
+    static constexpr std::uint32_t kQuirkLinearLookAhead = 1u << 2;
     static constexpr float kGrFullScaleDb = 24.0f;           // full scale of the GR bar (our choice)
     static constexpr int kMaxOptions = 3;
 
@@ -71,8 +76,14 @@ public:
     void setParam(int index, float value01) noexcept override;
     void setOption(int which, int value) noexcept override; // kOpt*, kClearState
     void process(float* left, float* right, const ProcessContext&) noexcept override;
+    void alignDryForMix(float* left, float* right, bool active, bool usesDry) noexcept override;
     int latencySamples() const noexcept override; // the look-ahead delay (88 at 44.1 kHz) while Look-ahead is on
-    void setQuirkProfile(std::uint32_t mask) noexcept override { quirkHoldInit_ = (mask & kQuirkHoldInit) != 0; }
+    void setQuirkProfile(std::uint32_t mask) noexcept override
+    {
+        quirkHoldInit_ = (mask & kQuirkHoldInit) != 0;
+        immediateDry_ = (mask & kQuirkImmediateDry) != 0;
+        linearLookAhead_ = (mask & kQuirkLinearLookAhead) != 0;
+    }
     float telemetry(int which) const noexcept override;
 
     // The two implementations (bit-exact on finite input; process() runs the vector one).
@@ -140,6 +151,8 @@ private:
     std::vector<float> laL_, laR_;
     int laLen_ = 89, laPos_ = 0;
     float laFade_ = 1.0f, laStep_ = 0.0f;
+    bool delayedBlock_ = false, immediateDry_ = false, linearLookAhead_ = false;
+    float dryAlign_ = 0.0f;
 
     Meter mtr_[4]{}; // in L, in R, out L, out R
     double fs_ = 44100.0;

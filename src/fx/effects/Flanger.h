@@ -11,26 +11,29 @@
 //   gain    g(d) = f32(f32(1 + f32(d·0.013154167)) − 0.6314) for d <= 48, else 1 (strict knee), after the loop
 //           (FX-223); the pre-gain y feeds back; no limiter (FX-224)
 //   rate    k0 free 0.01·rint(1 + 99v) Hz or SYNC (64…1 beats per cycle), clamped to 0.00026042…128 Hz, at the next
-//           block; k1…k4 at once
+//           block. The Reference profile applies k1…k4 at once.
 //
 // Knobs k: 0 rate, 1 width (depth), 2 phase, 3 delay (depth scale), 4 feedback, 5 mix (the shell's). Option 0 = SYNC
 // ("fx.flanger.sync"). retrigger() / setOption(kRetrigger) restart the LFO at phase 0 (FX-262); reset() (activation,
-// FX-261) zeroes the rings and buffers and keeps the write index, y_prev and the feedback; no start-up mute (FX-260).
+// FX-261) clears the delay and keeps the write index and feedback amount. No start-up mute (FX-260).
 //
 // Quirk profile (FX-052; the Reference profile sets every bit, read at the next reset()):
+//   kFlangerQuirkStepFeedback   Apply feedback edits immediately. Sixteen ramps over 5 ms.
+//   kFlangerQuirkStepDelay   Apply live WIDTH, PHASE and DELAY immediately. Sixteen glides over 32 ms.
 //   kFlangerQuirkFixed44k    FX-280 (+ FX-1380): kernel and oscillator built at 44,100 Hz. Sixteen: the real fs.
 //   kFlangerQuirkPhase380    FX-281: phase degrees / 380 (max 170.5°). Sixteen: / 360.
 //   kFlangerQuirkChangeTrap  (our bit; F026, FX-056): a first RATE of 0.5 (the constructor's "last") is a no-op.
+//   kFlangerQuirkKeepSample   FX-261: the last wet sample feeds back after reset. Sixteen clears it with the ring.
 // FX-282: every field (the LFO counter included) is initialised to 0, the state the model assumes, in both profiles.
 //
-// NEON: the feedback makes the loop sample-serial, so L and R run in the two lanes of a float32x2_t; the
-// integer taps, fractions and the delay gains are computed 4 samples per vector before the loop (the scalar reference
-// computes the same values per sample; same IEEE operations). Budget 10k cycles / block (tests/bench/fx/flanger.cpp).
+// Adjacent taps behind the write head run in groups of four. Ring wraps,
+// changing integer taps and short feedback loops use the ordered sample path.
 #pragma once
 
 #include "base/Limits.h"
 #include "fx/EffectBase.h"
 #include "dsp/kernels/chorus_params.h"
+#include "dsp/Ramps.h"
 #include "fx/effects/Oscillator.h"
 
 #include <cstdint>
@@ -42,6 +45,9 @@ namespace fx
 constexpr std::uint32_t kFlangerQuirkFixed44k = 1u << 0;  // FX-280 / FX-1380
 constexpr std::uint32_t kFlangerQuirkPhase380 = 1u << 1;  // FX-281
 constexpr std::uint32_t kFlangerQuirkChangeTrap = 1u << 2; // research F026 (our quirk bit)
+constexpr std::uint32_t kFlangerQuirkKeepSample = 1u << 3;
+constexpr std::uint32_t kFlangerQuirkStepDelay = 1u << 4;
+constexpr std::uint32_t kFlangerQuirkStepFeedback = 1u << 5;
 
 inline constexpr std::string_view kFlangerOptions[] = {"fx.flanger.sync"};
 
@@ -84,17 +90,15 @@ private:
     void setPhase(float v) noexcept;
     void setFeedback(float v) noexcept;
     void zeroBuffers() noexcept;
-    void prepass() noexcept;     // integer taps, fractions, gains of the block (both kernels)
-    void loopScalar(float* l, float* r) noexcept;
-    void loopVector(float* l, float* r) noexcept; // base::simd, bit-equal to loopScalar
-    void gainStage(float* l, float* r) noexcept;
-
+    template <bool Vec> void delay(float* l, float* r, const float* gains) noexcept;
     double fs_ = 44100.0;
     std::uint32_t quirks_ = 0;
     int kfs_ = 44100, ln_ = 0, w_ = 0, cap_ = 0;
     std::vector<float> ring_; // two rings of capacity cap_ (L at 0, R at cap_), allocated in prepare()
     ModOscillator osc_;
+    ModOscillator::DelayGlide glide_;
     float rate_ = 0.1f, depth_ = 100.0f, phase_ = 0.0f, scale_ = 2.0f, fbI_ = 0.0f, fb_ = 0.0f;
+    dsp::SmoothFloat feedbackGain_;
     float y_[2]{};
     bool resetFlag_ = true, retrig_ = false, fresh_ = true, scalar_ = false;
     dsp::mod::LinParam pRate_, pBpm_;
@@ -107,11 +111,5 @@ private:
     std::uint32_t storedMask_ = 0;
     alignas(16) float dL_[base::kBlockFrames]{};
     alignas(16) float dR_[base::kBlockFrames]{};
-    alignas(16) float gL_[base::kBlockFrames]{};
-    alignas(16) float gR_[base::kBlockFrames]{};
-    alignas(16) float frL_[base::kBlockFrames]{};
-    alignas(16) float frR_[base::kBlockFrames]{};
-    alignas(16) std::int32_t iL_[base::kBlockFrames]{};
-    alignas(16) std::int32_t iR_[base::kBlockFrames]{};
 };
 } // namespace fx
