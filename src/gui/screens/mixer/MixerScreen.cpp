@@ -755,18 +755,15 @@ private:
 
     void setFaderFromY(int t, float y)
     {
+        if (! host_)
+            return;
         const int mode = trackMode(*host_, t);
         const auto key = mode == 1 || mode == 3 ? "midi.mix.volume" : "track.volume";
-        if (wideMixer() || mode == 1 || mode == 3)
-        {
-            const auto meter = ChannelStrip::mixerLayout(t, wideMixer(), true).meter;
-            const float inset = wideMixer() ? Meter::kClassicFaderInset : 1.0f;
-            const auto volume =
-                std::round(127 * std::clamp((meter.bottom() - inset - y) / (meter.h - 2 * inset), 0.0f, 1.0f));
-            setTrackParam(*host_, key, t, volume);
-            return;
-        }
-        setTrackParam(*host_, key, t, static_cast<float>(volumeIndexAtY(y, ChannelStrip::kMeterTopHold)));
+        // Every attached mixer uses the wide strip, in every theme.
+        const auto meter = ChannelStrip::mixerLayout(t, true, true).meter;
+        const float inset = Meter::kClassicFaderInset;
+        const auto volume = std::round(127 * std::clamp((meter.bottom() - inset - y) / (meter.h - 2 * inset), 0.0f, 1.0f));
+        setTrackParam(*host_, key, t, volume);
     }
 
     ScreenHost* host_;

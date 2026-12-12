@@ -722,9 +722,12 @@ int run(hal::PlatformSettings settings)
                     auto result = saveForHandoff();
                     persistFailed = ! result;
                     // The UI thread cannot consume a release event while it is saving. The reader still can.
-                    if (result && byKey && standby.preservePanel() &&
-                        (! platform.panel() || ! platform.panel()->powerHeld()))
-                        return base::Result<void>::failure("POWER released during save");
+                    if (result && byKey && standby.preservePanel())
+                    {
+                        const auto* panel = platform.panel();
+                        if (! panel || ! panel->powerHeld())
+                            return base::Result<void>::failure("POWER released during save");
+                    }
                     return result;
                 };
                 const auto r = standbyRequested ? standby.prepare(persist, byKey) : saveForHandoff();

@@ -256,10 +256,11 @@ public:
             c.value = static_cast<float>(cursor_ + 1);
             return;
         }
-        if (column == 1 && selectedLane() >= 0 && lane(selectedLane()).slot >= 0 && c.spec != nullptr)
+        const int sel = selectedLane();
+        if (column == 1 && sel >= 0 && lane(sel).slot >= 0 && c.spec != nullptr)
         {
             float v = 0;
-            c.locked = lockAt(selectedLane(), cursor_, v);
+            c.locked = lockAt(sel, cursor_, v);
             const float value = c.locked ? v : unlockedValue_;
             if (value != c.value)
                 c.valueText = {}; // a formatted track value may describe a different position
@@ -360,8 +361,9 @@ private:
         const std::uint64_t fresh = added & ~added_, freshHi = addedHi & ~addedHi_;
         added_ = added;
         addedHi_ = addedHi;
-        const int previousSlot = selectedLane() >= 0 ? lane(selectedLane()).slot : -1;
-        const int previousRecLane = selectedLane() >= 0 ? lane(selectedLane()).recordedLane : -1;
+        const int previous = selectedLane();
+        const int previousSlot = previous >= 0 ? lane(previous).slot : -1;
+        const int previousRecLane = previous >= 0 ? lane(previous).recordedLane : -1;
         const int previousCount = laneCount_;
         laneCount_ = 0;
 
