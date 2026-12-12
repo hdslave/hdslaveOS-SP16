@@ -109,17 +109,22 @@ TEST_CASE("Spante converts 44.1 kHz blocks to paired millisecond packets and re-
     CHECK(converter->resets() == 1);
 }
 
+static void enableAllInputs(engine::Engine& e)
+{
+    for (int t = 0; t < base::kTracks; ++t)
+    {
+        e.router().setTrackParam(0, t, engine::notes::TrackField::Type, static_cast<float>(model::TrackType::Thru));
+        e.router().setTrackParam(0, t, engine::notes::TrackField::Input, static_cast<float>(model::input::kCodeLine));
+    }
+}
+
 TEST_CASE("Spante carries all sixteen live strips and follows the global mute", "[spante]")
 {
     engine::TrackTap tap;
     auto e = std::make_unique<engine::Engine>();
     e->prepare({});
     e->setTrackTap(&tap);
-    for (int t = 0; t < base::kTracks; ++t)
-    {
-        e->router().setTrackParam(0, t, engine::notes::TrackField::Type, static_cast<float>(model::TrackType::Thru));
-        e->router().setTrackParam(0, t, engine::notes::TrackField::Input, static_cast<float>(model::input::kCodeLine));
-    }
+    enableAllInputs(*e);
     std::array<float, base::kBlockFrames> left{}, right{};
     left.fill(0.03f);
     right.fill(0.01f);
@@ -143,6 +148,58 @@ TEST_CASE("Spante carries all sixteen live strips and follows the global mute", 
     process();
     for (const auto& channel : block.samples)
         CHECK(channel == std::array<float, base::kBlockFrames>{});
+}
+
+TEST_CASE("Spante leaves local output bit identical even when the network stops draining", "[spante]")
+{
+    using Block = std::array<float, base::kBlockFrames>;
+    using Outputs = std::array<Block, engine::Engine::kOutputs>;
+    auto tap = std::make_unique<engine::TrackTap>();
+    auto local = std::make_unique<engine::Engine>();
+    auto linked = std::make_unique<engine::Engine>();
+    for (auto* e : {local.get(), linked.get()})
+    {
+        e->prepare({});
+        enableAllInputs(*e);
+    }
+    linked->setTrackTap(tap.get());
+    Block left{}, right{};
+    const float* in[] = {left.data(), right.data()};
+    const auto render = [&](engine::Engine& e, Outputs& audio)
+    {
+        std::array<float*, engine::Engine::kOutputs> out{};
+        for (std::size_t c = 0; c < audio.size(); ++c)
+            out[c] = audio[c].data();
+        base::rt::ScopedRealtimeThread rt;
+        e.process({.in = in, .numIn = 2, .out = out.data(), .numOut = engine::Engine::kOutputs,
+                   .frames = base::kBlockFrames});
+    };
+    bool heardWhileFull = false;
+    for (int n = 0; n < 160; ++n)
+    {
+        for (std::size_t i = 0; i < left.size(); ++i)
+        {
+            left[i] = static_cast<float>((n + static_cast<int>(i)) % 31 - 15) * 0.001f;
+            right[i] = -0.5f * left[i];
+        }
+        if (n == 104 || n == 108)
+            for (auto* e : {local.get(), linked.get()})
+                e->outputs().router().setMuteAll(n == 104);
+        if (n == 128)
+            tap->deactivate();
+        if (n == 144)
+            tap->activate();
+        Outputs reference{}, actual{};
+        render(*local, reference);
+        render(*linked, actual);
+        REQUIRE(std::memcmp(reference.data(), actual.data(), sizeof(Outputs)) == 0);
+        if (n < 64 || n >= 144)
+            REQUIRE(tap->consume([](const auto&) {}));
+        if (n < 128 && tap->dropped() != 0 && std::abs(actual[0].back()) > 0.0001f)
+            heardWhileFull = true;
+    }
+    CHECK(heardWhileFull);
+    CHECK(tap->dropped() == 64 - engine::TrackTap::kCapacity);
 }
 
 TEST_CASE("Spante trims stale slots and keeps every channel aligned across ring wraps", "[spante]")
@@ -243,6 +300,30 @@ TEST_CASE("Spante pairs Mac sends and preserves sample time across late producti
     CHECK(external.deadline() == 102 * ms);
     external.anchor(123 * ms);
     CHECK(external.timestamp(false) == 123 * 48);
+}
+
+TEST_CASE("Spante rebases cannot keep a stalled source alive indefinitely", "[spante]")
+{
+    constexpr auto ms = PacketClock::kPeriod;
+    for (bool multicast : {false, true})
+    {
+        PacketClock clock(false, multicast);
+        clock.anchor(100 * ms);
+        const auto ts = clock.timestamp(true);
+        clock.sent(ts);
+        for (int tick = 105; tick <= 121; tick += 4)
+        {
+            REQUIRE(clock.empty(tick * ms, false));
+            CHECK(clock.remaining(tick * ms, false) > -PacketClock::kStale);
+            CHECK(clock.timestamp(false) == ts + kFrames);
+        }
+        CHECK(clock.deadline() == 122 * ms);
+        CHECK(clock.remaining(122 * ms, false) == -PacketClock::kStale);
+        clock.anchor(122 * ms);
+        CHECK(clock.remaining(122 * ms, true) == ms);
+        clock.sent(clock.timestamp(true));
+        CHECK(clock.remaining(124 * ms, false) == 0);
+    }
 }
 
 TEST_CASE("Spante packs every L24 lane exactly including halfway and invalid inputs", "[spante]")

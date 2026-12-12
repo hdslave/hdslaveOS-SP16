@@ -34,6 +34,7 @@ class PacketClock
 {
 public:
     static constexpr std::int64_t kPeriod = 1'000'000;
+    static constexpr std::int64_t kStale = 20 * kPeriod;
     explicit PacketClock(bool external, bool multicast = false) noexcept
         : external_(external), stagger_(external || multicast) {}
     void anchor(std::int64_t now) noexcept { tick_ = now / kPeriod + 1; }
@@ -50,6 +51,13 @@ public:
     {
         next_ = timestamp + kFrames;
         ++tick_;
+        due_ = deadline();
+    }
+    // Moving a send slot cannot make a partial block fresh again. Measure
+    // starvation from the original deadline until a pair actually leaves.
+    std::int64_t remaining(std::int64_t now, bool first) const noexcept
+    {
+        return (first ? deadline() : due_) - now;
     }
     bool empty(std::int64_t now, bool first) noexcept
     {
@@ -64,7 +72,7 @@ public:
     }
 
 private:
-    std::int64_t tick_ = 0;
+    std::int64_t tick_ = 0, due_ = 0;
     std::uint32_t next_ = 0;
     bool external_, stagger_;
 };
@@ -77,6 +85,7 @@ public:
     void reset() noexcept;
     void append(const engine::TrackTap::Block& block) noexcept;
     bool render(Audio& out, int aheadNs = 0) noexcept;
+    bool hasBlock() const noexcept { return haveBlock_; }
     std::uint32_t primeBlocks() const noexcept { return (prime_ + base::kBlockFrames - 1) / base::kBlockFrames; }
     unsigned trimmed() const noexcept { return trimmed_; }
     unsigned resets() const noexcept { return resets_; }

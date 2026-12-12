@@ -293,9 +293,10 @@ void Sender::run() noexcept
         const auto firstSend = schedule.firstSend();
         const auto now = clock();
         const auto wait = deadline - now;
-        if (wait <= -20 * ms || wait > ms)
+        const auto remainingAudio = schedule.remaining(now, first);
+        if (remainingAudio <= -PacketClock::kStale || wait > ms)
         {
-            restart(wait);
+            restart(wait > ms ? wait : remainingAudio);
             continue;
         }
         const auto ahead = schedule.prepareAt() - now;
@@ -321,7 +322,14 @@ void Sender::run() noexcept
         {
             // A block can become ready during the preparation window. If a
             // running producer is late, retry the same timestamp without spinning.
-            if (ahead > 0)
+            // With no source block at all we cannot prime this tick.
+            // Check once per millisecond until the producer returns.
+            if (first && ! converter_.hasBlock())
+            {
+                schedule.empty(now, true);
+                sleepUntil(schedule.prepareAt());
+            }
+            else if (ahead > 0)
                 sleepUntil(schedule.prepareAt());
             else if (now < firstSend)
                 sleepUntil(firstSend);
@@ -348,7 +356,7 @@ void Sender::run() noexcept
             const auto slot = f == 0 ? firstSend : deadline;
             if (f != 0 && firstSend != deadline)
                 remaining = sleepUntil(slot);
-            if (remaining > 0 || remaining <= -20 * ms)
+            if (remaining > 0 || remaining <= -PacketClock::kStale)
             {
                 restart(remaining);
                 interrupted = true;

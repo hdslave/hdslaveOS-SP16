@@ -717,6 +717,10 @@ In direct mode the sender paces packets with the raw monotonic clock so
 system time adjustments do not change the send rate. It falls back to the
 regular monotonic clock if raw time is unavailable. The exit report shows
 the clock and how many pairs were ready without an extra preparation wake.
+If the engine stops supplying blocks for 20 ms past the original send
+deadline, the sender discards its stale converter history and primes a
+fresh stream when audio returns. This leaves local playback independent
+of network recovery.
 Only set `spante_tai_offset` when an external PTPv2 service already
 disciplines system UTC. Enter the TAI minus UTC offset
 in seconds. DriftOS does not configure PTP or verify clock lock.
