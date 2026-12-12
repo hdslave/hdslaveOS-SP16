@@ -63,7 +63,11 @@ APP_ALWAYS_INLINE F32x4 hermiteGroup(const float* s, const std::ptrdiff_t (&i)[4
 }
 
 template <int Channels>
-void hermiteBody(const float* const* src, Fixed& pos, Fixed step, float* const* dst, int groups) noexcept
+#if APP_SIMD_NEON && ! APP_SIMD_NEON_64
+// On ARMv7, keeping this loop out of the interpolator dispatch reduces stack traffic.
+APP_HOT APP_NOINLINE
+#endif
+Fixed hermiteBody(const float* const* src, Fixed pos, Fixed step, float* const* dst, int groups) noexcept
 {
     const F32x4 half = F32x4::splat(0.5f), one = F32x4::splat(1.0f), two = F32x4::splat(2.0f);
     const F32x4 oneHalf = F32x4::splat(1.5f), twoHalf = F32x4::splat(2.5f);
@@ -72,28 +76,33 @@ void hermiteBody(const float* const* src, Fixed& pos, Fixed step, float* const* 
     float* d0 = dst[0];
     float* d1 = Channels == 2 ? dst[1] : nullptr;
     base::simd::FractionRamp fractions(static_cast<std::uint32_t>(pos), static_cast<std::uint32_t>(step));
-    Fixed p = pos;
+    // Advance the first tap (one frame before the playhead) directly. The low word is unchanged.
+    // Unsigned steps wrap in either direction. Recover signed indices before each load.
+    using Phase = std::uint64_t;
+    const auto fraction = [](Phase at) { return fractionOf(static_cast<Fixed>(at)); };
+    const auto first = [](Phase at) { return static_cast<std::ptrdiff_t>(indexOf(static_cast<Fixed>(at))); };
+    const Phase increment = static_cast<Phase>(step);
+    Phase p = static_cast<Phase>(pos) - kOne;
     for (int g = 0; g < groups; ++g)
     {
-        const Fixed p1 = p + step, p2 = p1 + step, p3 = p2 + step;
+        const Phase p1 = p + increment, p2 = p1 + increment, p3 = p2 + increment;
         const F32x4 x = fractions.next([&] {
-            return F32x4::set(fractionOf(p), fractionOf(p1), fractionOf(p2), fractionOf(p3));
+            return F32x4::set(fraction(p), fraction(p1), fraction(p2), fraction(p3));
         });
-        // Both channels use the same first tap. Keep positions in Q32.32 until the address calculation.
-        const auto first = [](Fixed at) { return static_cast<std::ptrdiff_t>(indexOf(at) - 1); };
         const std::ptrdiff_t i[4] = {first(p), first(p1), first(p2), first(p3)};
-        p = p3 + step;
-        // hermiteWeights() lane by lane, the same operations in the same order
+        p = p3 + increment;
+        // Halving a Q32 fraction is exact. Share that product between the two outer weights.
         const F32x4 x2 = x * x;
-        const F32x4 wm1 = ((x * -0.5f + one) * x - half) * x;
+        const F32x4 halfX = half * x;
+        const F32x4 wm1 = ((one - halfX) * x - half) * x;
         const F32x4 w0 = (oneHalf * x - twoHalf) * x2 + one;
         const F32x4 w1 = ((x * -1.5f + two) * x + half) * x;
-        const F32x4 w2 = (half * x - half) * x2;
+        const F32x4 w2 = (halfX - half) * x2;
         hermiteGroup(s0, i, wm1, w0, w1, w2).store(d0 + 4 * g);
         if constexpr (Channels == 2)
             hermiteGroup(s1, i, wm1, w0, w1, w2).store(d1 + 4 * g);
     }
-    pos = p;
+    return static_cast<Fixed>(p + kOne); // Restore the playhead for the scalar tail.
 }
 } // namespace
 
@@ -102,11 +111,8 @@ void hermite4(const float* const* src, int channels, Fixed pos, Fixed step, floa
     const int groups = frames / 4;
     if (groups == 0)
         return scalar::hermite4(src, channels, pos, step, dst, frames);
-    Fixed p = pos;
-    if (channels == 2)
-        hermiteBody<2>(src, p, step, dst, groups);
-    else
-        hermiteBody<1>(src, p, step, dst, groups);
+    const Fixed p = channels == 2 ? hermiteBody<2>(src, pos, step, dst, groups)
+                                  : hermiteBody<1>(src, pos, step, dst, groups);
     const int done = groups * 4;
     if (done < frames)
     {

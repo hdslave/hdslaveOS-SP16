@@ -147,6 +147,27 @@ TEST_CASE("voice.hermite: Q32 fractions round and wrap identically in both direc
             }
 }
 
+TEST_CASE("voice.hermite: the first tap crosses zero in forward and reverse playback", "[voice][interp][simd]")
+{
+    // Seven output frames span exactly ten input samples, including the two outer taps.
+    const auto l = noise(10, 73), r = noise(10, 79);
+    const float* src[] {l.data() + 4, r.data() + 4};
+    for (int channels : {1, 2})
+        for (auto step : {k::kOne, -k::kOne})
+            for (auto low : {0u, 1u, 0x80000000u, 0xffffffffu})
+                for (int frames : {4, 5, 6, 7})
+                {
+                    CAPTURE(channels, step, low, frames);
+                    const k::Fixed start = -3 * step + low;
+                    float reference[2][8] {}, result[2][8] {};
+                    float* ds[] {reference[0], reference[1]};
+                    float* dv[] {result[0], result[1]};
+                    k::scalar::hermite4(src, channels, start, step, ds, frames);
+                    k::vector::hermite4(src, channels, start, step, dv, frames);
+                    CHECK(std::memcmp(reference, result, sizeof result) == 0);
+                }
+}
+
 TEST_CASE("voice.hermite: the copy fast path equals the interpolated path at rate ±1", "[voice][interp]")
 {
     const auto l = noise(300, 3);
