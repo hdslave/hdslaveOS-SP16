@@ -59,6 +59,59 @@ std::array<int, base::kMidiNotesPerStep> pitchesOf(const notes::NoteEvent& e, co
     }
     return pitches;
 }
+// Only the strip's current track(s) receive overrides. Project settings stay untouched.
+struct StripOverrides
+{
+    std::uint32_t rows = 0;
+    std::array<int, mod::kMidiMotionRows> values{};
+    int velocity = -1;
+    float length = -1;
+};
+StripOverrides overrides(Engine* engine, int track) noexcept
+{
+    StripOverrides out;
+    if (! engine)
+        return out;
+    const auto& ribbon = engine->ribbon();
+    const int bank = ribbon.userBank();
+    if (bank < 0 || ! (ribbon.targetTracks() & (1u << track)))
+        return out;
+    for (int i = 0; i < model::kRibbonItems; ++i)
+    {
+        const auto id = ribbon.item(bank, i).target;
+        if (id == mod::kNoDest)
+            continue;
+        const int r = mod::midiMotionRow(id);
+        if (r < 0 && id != params::ParamId::MidiVelocity && id != params::ParamId::MidiLength)
+            continue;
+        const double value = params::spec(id).fromNormalised(static_cast<double>(ribbon.mapped(i)));
+        if (r >= 0)
+        {
+            if (out.rows & (1u << r))
+                continue;
+            out.rows |= 1u << r;
+            out.values[static_cast<std::size_t>(r)] = static_cast<int>(std::lround(value));
+        }
+        else if (id == params::ParamId::MidiVelocity)
+            out.velocity = static_cast<int>(std::lround(value));
+        else
+            out.length = static_cast<float>(value);
+    }
+    return out;
+}
+int storedRow(const TxTrack& s, int row) noexcept
+{
+    if (row == kRowPb)
+        return s.pitchBend;
+    if (row == kRowAt)
+        return s.aftertouch;
+    if (row < kRowExtra)
+        return s.ccValue[static_cast<std::size_t>(row - kRowCc)];
+    return s
+        .extraCc[static_cast<std::size_t>((row - kRowExtra) / base::kKnobs)]
+                [static_cast<std::size_t>((row - kRowExtra) % base::kKnobs)]
+        .value;
+}
 } // namespace
 
 // One controller value (128 = pitch bend 14-bit, 129 = aftertouch) on every port; ON CHANGE skips a repeat.
@@ -302,6 +355,7 @@ void MidiStage::trackOut(const BlockContext& ctx, std::uint32_t ports) noexcept
     {
         endKeyboardOut(-1, true);
         endAllHeldFx();
+        stripRows_ = {};
         return;
     }
 
@@ -310,7 +364,7 @@ void MidiStage::trackOut(const BlockContext& ctx, std::uint32_t ports) noexcept
     for (const auto& e : router.blockEvents())
     {
         const int t = e.track;
-        if (! (audible >> t & 1u))
+        if (e.stripKey || ! (audible >> t & 1u))
             continue;
         if (e.kind == notes::NoteKind::AllOff || e.kind == notes::NoteKind::Choke)
         {
@@ -374,7 +428,14 @@ void MidiStage::trackOut(const BlockContext& ctx, std::uint32_t ports) noexcept
         const auto& motion = engine_->motion();
         const std::uint32_t lanes = noteScene == scene ? motion.midiRows(t) : 0;
         std::uint32_t locked = 0;
-        const auto laneOr = [&](int row, int stored) noexcept {
+        const auto strip = noteScene == scene ? overrides(engine_, t) : StripOverrides{};
+        const auto laneOr = [&](int row, int stored) noexcept
+        {
+            if (strip.rows & (1u << row))
+            {
+                stripRows_[ti] |= 1u << row;
+                return strip.values[static_cast<std::size_t>(row)];
+            }
             if ((lanes >> row & 1u) == 0)
                 return stored;
             const int lane = motion.midiRowValue(t, row);
@@ -441,9 +502,10 @@ MidiStage::NotePlay MidiStage::notePlay(const notes::NoteEvent& e, int scene, do
     const int locked = lockOr(e, LockSlot::MidiVelocity, -1);
     if (locked == 0)
         return r;
-    const int vel = locked > 0 ? locked : s.velocity;
+    const auto strip = overrides(engine_, e.track);
+    const int vel = locked > 0 ? locked : strip.velocity >= 0 ? strip.velocity : s.velocity;
     r.velocity = vel > 0 ? vel : (e.velocity > 0 ? e.velocity : 100);
-    const float steps = lockOr(e, LockSlot::MidiLength, s.length);
+    const float steps = lockOr(e, LockSlot::MidiLength, strip.length >= 0 ? strip.length : s.length);
     r.length = static_cast<std::int64_t>(std::llround(static_cast<double>(steps) * framesPerStep));
     r.keys = pitchesOf(e, s, mono);
     return r;
@@ -616,10 +678,20 @@ void MidiStage::laneOut(int scene, std::uint16_t tracks, std::uint32_t ports, st
     for (int t = 0; t < base::kTracks; ++t)
     {
         const auto ti = static_cast<std::size_t>(t);
-        const std::uint32_t rows = (tracks >> t & 1u) != 0 ? motion.midiRows(t) : 0u;
-        laneValid_[ti] &= rows;
-        if (rows == 0 || ! due)
+        if (! (tracks & (1u << t)))
+        {
+            stripRows_[ti] = laneValid_[ti] = 0;
             continue;
+        }
+        const auto strip = overrides(engine_, t);
+        const auto lanes = motion.midiRows(t);
+        // Restore the live lane, or the stored value, once on lift. Respect the same output budget as motion.
+        const auto returning = stripRows_[ti] & ~strip.rows;
+        const auto rows = lanes | strip.rows | returning;
+        laneValid_[ti] &= rows;
+        if (! rows || ! due)
+            continue;
+        stripRows_[ti] = strip.rows;
         const auto& s = tracks_[static_cast<std::size_t>(scene)][ti];
         const int ch = (outChannel_[ti] - 1) & (kChannels - 1);
         const bool padPressure = std::any_of(padOutput_.begin(), padOutput_.end(), [t](const PadOutput& pad) {
@@ -628,9 +700,13 @@ void MidiStage::laneOut(int scene, std::uint16_t tracks, std::uint32_t ports, st
         for (std::uint32_t left = rows & ~lockedRows_[ti]; left != 0; left &= left - 1u)
         {
             const int r = std::countr_zero(left);
-            const int value = motion.midiRowValue(t, r);
+            const auto bit = 1u << r;
+            const int value = (strip.rows & bit) ? strip.values[static_cast<std::size_t>(r)]
+                              : (lanes & bit)    ? motion.midiRowValue(t, r)
+                                                 : storedRow(s, r);
             auto& last = laneSent_[ti][static_cast<std::size_t>(r)];
-            if ((laneValid_[ti] >> r & 1u) != 0 && (last.value == value || last.slot == slot))
+            if (! (returning & bit) && (laneValid_[ti] & bit) &&
+                (last.value == value || (! (strip.rows & bit) && last.slot == slot)))
                 continue;
             if (r == kRowPb)
             {
@@ -824,7 +900,22 @@ void MidiStage::processOut(const BlockContext& ctx, std::uint16_t sampleScaleHit
         lockedRows_ = {};
     }
     const std::uint32_t ports = unitOut_ & (kMaxPorts < 32 ? (1u << kMaxPorts) - 1u : ~0u);
+    const auto& arp = engine_->touchArp();
+    if (arp.cut() || loadingPrograms_ || ! out_[static_cast<std::size_t>(Enable::NoteCc)])
+        outSched_.endStrip(blockStart_);
     trackOut(ctx, ports);
+    if (arp.fired() && ! arp.plugin() && ! loadingPrograms_ && out_[static_cast<std::size_t>(Enable::NoteCc)])
+    {
+        const auto& hit = arp.hit();
+        const auto at = blockStart_ + hit.off;
+        outSched_.endStrip(at);
+        if (audibleNoteMask_ & (1u << hit.track))
+        {
+            const int ch = (outChannel_[hit.track] - 1) & (kChannels - 1);
+            for (auto mask = ports & hub_.outputMask(); mask; mask &= mask - 1)
+                outSched_.stripNote(std::countr_zero(mask), ch, hit.key, hit.vel, at, hit.len, hit.track);
+        }
+    }
     recordScalePadHits(ctx, sampleScaleHits); // show sequenced notes even when external MIDI output is disabled
     easePadPressure(ports);
     publishPadChannelPressure(ports);

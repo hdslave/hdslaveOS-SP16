@@ -10,6 +10,7 @@
 #include "engine/seq/PatternData.h"
 #include "model/Project.h"
 #include "params/MidiFx.h"
+#include "params/MidiFxTarget.h"
 
 #include <catch_amalgamated.hpp>
 
@@ -1289,4 +1290,599 @@ TEST_CASE("The sustain pedal follows the instruments through scene switches", "[
     }
     f.r.e->setInstrument(0, 0, nullptr);
     f.r.e->setInstrument(1, 0, nullptr);
+}
+
+namespace
+{
+auto& armStrip(Fx& f, bool keys = false)
+{
+    engine::mod::RibbonBank bank;
+    bank.arp = model::touch::preset(0);
+    bank.arp[model::touch::Source] = keys ? 1 : 0;
+    auto& ribbon = f.r.e->ribbon();
+    ribbon.setBank(0, bank);
+    ribbon.setMode(model::ribbon::Mode::User1);
+    return ribbon;
+}
+} // namespace
+
+TEST_CASE("Touch Arp: a fresh touch plays the chord on a free grid, HOLD and lift own its offs", "[midifx][ribbon]")
+{
+    Fx f;
+    f.track().midi.notes = {60, 3, 7, 10};
+    f.slot(0, fxp::Type::Pitch, {{fxp::pitch::Transpose, 12}});
+    f.install();
+    auto& ribbon = armStrip(f);
+    f.r.blocks(1);
+    REQUIRE(f.ons().empty());
+    ribbon.onStrip(0, true);
+    f.r.blocks(90);
+    auto on = f.ons();
+    REQUIRE(on.size() == 2);
+    CHECK(on.front().bytes[1] == 60);
+    CHECK(on.back().bytes[1] == 63);
+    CHECK(std::abs(static_cast<double>(on.back().frame - on.front().frame) - kSps) <= 1);
+    const auto off = f.r.sent(0x80);
+    REQUIRE(off.size() == 1);
+    CHECK(std::abs(static_cast<double>(off.front().frame - on.front().frame) - kSps * .1) <= 1);
+    ribbon.setHold(true);
+    ribbon.onStrip(127, true);
+    ribbon.onStrip(0, false);
+    f.r.blocks(86);
+    REQUIRE(f.ons().size() == 3);
+    CHECK(f.ons().back().bytes[1] == 67);
+    ribbon.setHold(false);
+    f.r.blocks(100);
+    CHECK(f.ons().size() == 3);
+    CHECK(f.r.sent(0x80).size() == 3);
+    ribbon.onStrip(127, true);
+    f.r.blocks(1);
+    REQUIRE(f.ons().size() == 4);
+    CHECK(f.ons().back().bytes[1] == 60);
+    ribbon.setMode(model::ribbon::Mode::Pitch);
+    f.r.blocks(1);
+    CHECK(f.r.sent(0x80).size() == 4);
+}
+TEST_CASE("Touch Arp: a three-note phrase crosses the 16-column boundary in phase", "[midifx][ribbon]")
+{
+    Fx f;
+    f.track().midi.notes = {60, 3, 7, 0};
+    f.install();
+    auto& ribbon = armStrip(f);
+    ribbon.onStrip(64, true);
+    f.r.blocks(static_cast<int>(16.5 * kSps / engine::kBlockFrames));
+    const auto on = f.ons();
+    REQUIRE(on.size() == 17);
+    CHECK(on.back().bytes[1] == 63);
+    CHECK(f.r.e->touchArp().playhead() == 16);
+    ribbon.onStrip(0, false);
+    f.r.blocks(1);
+    CHECK(f.r.e->touchArp().playhead() == -1);
+}
+TEST_CASE("Touch Arp: each page of marks follows MIDI output through random, pitch and gate edits", "[midifx][ribbon]")
+{
+    Fx f;
+    f.track().midi.notes = {60, 3, 7, 10};
+    f.install();
+    auto& ribbon = armStrip(f);
+    engine::mod::RibbonBank bank;
+    namespace a = model::touch;
+    bank.arp = a::preset(0);
+    bank.arp[a::Order] = fxp::arp::Random;
+    bank.arp[a::Octaves] = 2;
+    engine::AudioIO period{};
+    period.frames = engine::kBlockFrames;
+    for (int i = 0; i < 20; ++i)
+    {
+        bank.arp[a::Pitch] = i % 7 - 3;
+        ribbon.setBank(0, bank);
+        ribbon.onStrip((i * 37) % 128, true);
+        while (f.r.frame() < (static_cast<double>(i) + .98) * kSps)
+        {
+            f.r.e->process(period);
+            f.r.drain();
+        }
+        const auto feed = f.r.e->uiFeed();
+        const auto on = f.ons();
+        const auto off = f.r.sent(0x80);
+        REQUIRE(on.size() == static_cast<std::size_t>(i + 1));
+        REQUIRE(off.size() == on.size());
+        CHECK(feed.stripStep == i);
+        CHECK(feed.stripTrack == 0);
+        CHECK(feed.stripBank == 0);
+        for (std::size_t j = 0; j < feed.stripMarks.size(); ++j)
+        {
+            const auto& mark = feed.stripMarks[j];
+            const auto n = on.size() - 1 - (on.size() - 1) % feed.stripMarks.size() + j;
+            if (n >= on.size())
+            {
+                CHECK(mark.key == -1);
+                continue;
+            }
+            CHECK(mark.key == on[n].bytes[1]);
+            CHECK(off[n].bytes[1] == mark.key);
+            CHECK(std::abs(static_cast<double>(mark.gate) * kSps - static_cast<double>(off[n].frame - on[n].frame)) <
+                  .01);
+        }
+    }
+    ribbon.onStrip(0, false);
+    f.r.e->process(period);
+    const auto stopped = f.r.e->uiFeed();
+    CHECK(stopped.stripStep == -1);
+    for (const auto& mark : stopped.stripMarks)
+        CHECK(mark.key == -1);
+}
+
+TEST_CASE("Touch Arp: rate change shortens the displayed gate on a retrigger", "[midifx][ribbon]")
+{
+    Fx f;
+    f.track().midi.notes = {60, 3, 7, 0};
+    f.install();
+    auto& ribbon = armStrip(f);
+    engine::mod::RibbonBank bank;
+    bank.arp = model::touch::preset(1);
+    bank.arp[model::touch::Gate] = 95;
+    ribbon.setBank(0, bank);
+    f.play();
+    ribbon.onStrip(0, true);
+    f.r.blocks(12);
+    ribbon.onStrip(127, true);
+    f.r.blocks(35);
+    const auto on = f.ons(), off = f.r.sent(0x80);
+    REQUIRE(on.size() == 2);
+    REQUIRE(off.size() == 1);
+    CHECK(off.front().frame == on[1].frame);
+    const auto& mark = f.r.e->touchArp().marks()[0];
+    CHECK(mark.key == on.front().bytes[1]);
+    CHECK(std::abs(static_cast<double>(mark.gate) * 4 * kSps -
+                   static_cast<double>(off.front().frame - on.front().frame)) < .01);
+}
+
+TEST_CASE("Touch Arp: held MIDI keys feed only the arp and last release ends it", "[midifx][ribbon]")
+{
+    Fx f;
+    f.install();
+    auto& ribbon = armStrip(f, true);
+    engine::mod::RibbonBank bank;
+    bank.arp = ribbon.arp();
+    bank.arp[model::touch::Scale] = model::touch::Chromatic; // play the captured E natural unchanged
+    ribbon.setBank(0, bank);
+    f.r.blocks(1);
+    f.r.in(f.r.frame() + 1, {0x90, 67, 110});
+    f.r.in(f.r.frame() + 2, {0x90, 64, 110});
+    f.r.blocks(2);
+    CHECK(f.ons().empty());
+    ribbon.onStrip(120, true);
+    f.r.blocks(90);
+    auto on = f.ons();
+    REQUIRE(on.size() == 2);
+    CHECK(on.front().bytes[1] == 64);
+    CHECK(on.back().bytes[1] == 67);
+    f.r.in(f.r.frame() + 1, {0x80, 64, 0});
+    f.r.in(f.r.frame() + 2, {0x80, 67, 0});
+    f.r.blocks(100);
+    CHECK(f.ons().size() == 2);
+    CHECK(f.r.sent(0x80).size() == 2);
+}
+TEST_CASE("Touch Arp: a regular retrigger owns the key after lift", "[midifx][ribbon]")
+{
+    Fx f;
+    f.install();
+    auto& ribbon = armStrip(f);
+    ribbon.onStrip(127, true);
+    f.r.blocks(2);
+    f.r.press(0);
+    f.r.blocks(1);
+    REQUIRE(f.ons().size() == 2);
+    ribbon.onStrip(0, false);
+    f.r.blocks(1);
+    CHECK(f.r.sent(0x80).size() == 1);
+    f.r.blocks(100);
+    CHECK(f.r.sent(0x80).size() == 2);
+}
+TEST_CASE("Touch Arp: a plug-in gets one matched release when stopped", "[midifx][ribbon][plugin]")
+{
+    Fx f;
+    f.track().type = model::TrackType::Plugin;
+    Recorder rec(*f.r.e);
+    f.install();
+    f.r.e->setInstrument(0, 0, &rec);
+    auto& ribbon = armStrip(f);
+    ribbon.onStrip(127, true);
+    f.r.blocks(1);
+    ribbon.onStrip(0, false);
+    f.r.blocks(120);
+    CHECK(rec.of(NoteKind::On).size() == 1);
+    CHECK(rec.of(NoteKind::Off).size() == 1);
+    CHECK(f.ons().empty());
+    f.r.e->setInstrument(0, 0, nullptr);
+}
+TEST_CASE("Touch strip: MIDI FX only modulates the named slot and type and restores on lift", "[midifx][ribbon]")
+{
+    Fx f;
+    f.slot(0, fxp::Type::Velocity);
+    f.install();
+    engine::mod::RibbonBank bank;
+    bank.items[0].fx = {0, fxp::Type::Velocity, fxp::velocity::Rate};
+    bank.items[0].top01 = .25f;
+    bank.items[1].fx = {0, fxp::Type::Pitch, fxp::pitch::Transpose};
+    auto& ribbon = f.r.e->ribbon();
+    ribbon.setBank(1, bank);
+    ribbon.setMode(model::ribbon::Mode::User2);
+    ribbon.setApplyTo(model::ribbon::ApplyTo::SelectedTrack);
+    ribbon.onStrip(127, true);
+    f.r.press(0);
+    f.r.blocks(2);
+    ribbon.onStrip(0, false);
+    f.r.press(0);
+    f.r.blocks(2);
+    const auto on = f.ons();
+    REQUIRE(on.size() == 2);
+    CHECK(on.front().bytes[2] == 50);
+    CHECK(on.back().bytes[2] == 100);
+    CHECK(on.front().bytes[1] == 60);
+}
+TEST_CASE("Touch strip: changing the key preserves a simultaneous CC ramp", "[midi][ribbon]")
+{
+    engine::mod::Ribbon ribbon;
+    ribbon.prepare(44100);
+    ribbon.setMode(model::ribbon::Mode::User1);
+    engine::mod::RibbonBank bank;
+    bank.arp = model::touch::preset(0);
+    bank.items[0].target = params::ParamId::Cc1P3Value;
+    bank.items[0].smoothMs = 120;
+    ribbon.setBank(0, bank);
+    ribbon.onStrip(0, true);
+    ribbon.advanceUser();
+    ribbon.onStrip(127, true);
+    ribbon.advanceUser();
+    const float first = ribbon.mapped(0);
+    REQUIRE(first > 0.f);
+    REQUIRE(first < 0.1f);
+    bank.arpRoot = 3;
+    ribbon.setBank(0, bank);
+    ribbon.advanceUser();
+    const float second = ribbon.mapped(0);
+    CHECK(second > first);
+    CHECK(second < first * 2.f);
+    bank.arp[model::touch::Scale] = model::touch::Major;
+    ribbon.setBank(0, bank);
+    ribbon.advanceUser();
+    CHECK(ribbon.mapped(0) > second);
+    CHECK(ribbon.mapped(0) < second + first);
+}
+
+TEST_CASE("Touch Arp: SCALE pads play independently or supply the phrase on a non-C track", "[midifx][ribbon]")
+{
+    namespace a = model::touch;
+    const bool keys = GENERATE(false, true);
+    CAPTURE(keys);
+    Fx f;
+    f.track().midi.notes = {48, 0, 0, 0};
+    f.track().midiScale.rootNote = 65; // F, independent of NOTE 1
+    f.track().midiScale.type = 6;      // natural minor
+    f.install();
+    auto& router = f.r.e->router();
+    router.setPadMode(engine::notes::PadMode::Scale);
+    auto& ribbon = armStrip(f, keys);
+    engine::mod::RibbonBank bank;
+    bank.arp = ribbon.arp();
+    bank.arpRoot = 3; // D
+    ribbon.setBank(0, bank);
+    f.r.blocks(1);
+    engine::notes::LiveNote pad;
+    pad.pad = 2; // third pad, A-flat
+    pad.velocity = 100;
+    REQUIRE(router.pushLive(pad));
+    f.r.blocks(2);
+    if (keys)
+        REQUIRE(f.ons().empty());
+    else
+    {
+        REQUIRE(f.ons().size() == 1);
+        CHECK(f.ons().front().bytes[1] == 68);
+    }
+    ribbon.onStrip(100, true);
+    f.r.blocks(1);
+    REQUIRE(f.ons().size() == (keys ? 1 : 2));
+    CHECK(f.ons().back().bytes[1] == (keys ? 65 : 45)); // F minor to D minor
+    bank.arp[a::Scale] = a::Major;
+    ribbon.setBank(0, bank);
+    f.r.blocks(86);
+    REQUIRE(f.ons().size() == (keys ? 2 : 3));
+    CHECK(f.ons().back().bytes[1] == (keys ? 66 : 45));
+    bank.arpRoot = 0; // follow F again
+    ribbon.setBank(0, bank);
+    f.r.blocks(86);
+    REQUIRE(f.ons().size() == (keys ? 3 : 4));
+    CHECK(f.ons().back().bytes[1] == (keys ? 69 : 48));
+    pad.velocity = 0;
+    REQUIRE(router.pushLive(pad));
+    ribbon.onStrip(0, false);
+    f.r.blocks(100);
+    CHECK(f.r.sent(0x80).size() == f.ons().size());
+}
+
+TEST_CASE("Touch strip: an active CC sweeps and returns without a trigger", "[midi][ribbon]")
+{
+    Fx f;
+    f.track().midi.cc1[0] = {74, 30, true, {}};
+    f.install();
+    engine::mod::RibbonBank bank;
+    bank.items[0].target = params::ParamId::Cc1P3Value;
+    auto& ribbon = f.r.e->ribbon();
+    ribbon.setBank(0, bank);
+    ribbon.setMode(model::ribbon::Mode::User1);
+    ribbon.setApplyTo(model::ribbon::ApplyTo::SelectedTrack);
+    ribbon.onStrip(127, true);
+    f.r.blocks(20);
+    ribbon.onStrip(0, false);
+    f.r.blocks(20);
+    std::vector<int> values;
+    for (const auto& s : f.r.sent(0xb0))
+        if (s.bytes[1] == 74)
+            values.push_back(s.bytes[2]);
+    REQUIRE(values.size() == 2);
+    CHECK(values[0] == 127);
+    CHECK(values[1] == 30);
+}
+
+TEST_CASE("Touch Arp: transport, triplet zones and STOP share the MIDI FX clock", "[ribbon][midifx]")
+{
+    Fx f;
+    f.install();
+    auto& ribbon = armStrip(f);
+    engine::mod::RibbonBank bank;
+    bank.arp = model::touch::preset(1);
+    ribbon.setBank(0, bank);
+    f.play();
+    f.r.blocks(10);
+    ribbon.onStrip(50, true); // eighth-note triplets
+    f.r.blocks(240);
+    const auto ons = f.ons();
+    REQUIRE(ons.size() == 2);
+    CHECK(std::abs(static_cast<double>(ons[0].frame - f.start) - kSps * 4 / 3) < 1.1);
+    CHECK(std::abs(static_cast<double>(ons[1].frame - f.start) - kSps * 8 / 3) < 1.1);
+    f.r.e->transport().command({engine::TransportCmd::Stop, 1.0});
+    f.r.blocks(130);
+    CHECK(f.ons().size() == 2);
+    CHECK(f.r.sent(0x80).size() == 2);
+    CHECK(ribbon.effectivePosition() == -1);
+}
+
+TEST_CASE("Touch Arp: HOLD remembers the chord across staggered key lifts", "[ribbon][midifx]")
+{
+    Fx f;
+    f.install();
+    auto& ribbon = armStrip(f, true);
+    f.r.blocks(1);
+    f.r.in(f.r.frame() + 1, {0x90, 60, 100});
+    f.r.in(f.r.frame() + 2, {0x90, 67, 100});
+    ribbon.setHold(true);
+    ribbon.onStrip(96, true);
+    f.r.blocks(2);
+    f.r.in(f.r.frame() + 1, {0x80, 60, 0});
+    f.r.blocks(3);
+    f.r.in(f.r.frame() + 1, {0x80, 67, 0});
+    ribbon.onStrip(0, false);
+    f.r.blocks(180);
+    const auto on = f.ons();
+    REQUIRE(on.size() == 3);
+    CHECK(on[0].bytes[1] == 60);
+    CHECK(on[1].bytes[1] == 67);
+    CHECK(on[2].bytes[1] == 60);
+    ribbon.setHold(false);
+    f.r.blocks(1);
+    CHECK(f.r.sent(0x80).size() == 3);
+}
+
+TEST_CASE("Touch strip: endpoints, scale degrees and response curves", "[ribbon][midifx]")
+{
+    namespace a = model::touch;
+    CHECK(a::effective(a::preset(0), 0)[a::Gate] == 10);
+    CHECK(a::effective(a::preset(0), 127)[a::Gate] == 95);
+    CHECK(a::effective(a::preset(1), 0)[a::Rate] == 0);
+    CHECK(a::effective(a::preset(1), 127)[a::Rate] == 5);
+    CHECK(a::effective(a::preset(2), 0)[a::Pitch] == -7);
+    CHECK(a::effective(a::preset(2), 64)[a::Pitch] == 0);
+    CHECK(a::effective(a::preset(2), 127)[a::Pitch] == 7);
+    CHECK(a::transpose(60, 0, 2, 0) == 63);
+    CHECK(a::transpose(60, 0, 2, 1) == 64);
+    CHECK(a::transpose(60, 0, -2, 2) == 58);
+    CHECK(a::curve(.5f, 1) == .25f);
+    CHECK(a::curve(.5f, 2) == .75f);
+    CHECK_FALSE(fxp::target("strip.mfx.1.5.4")); // latch
+    CHECK_FALSE(fxp::target("strip.mfx.3.5.0")); // nonexistent slot
+    CHECK_FALSE(fxp::target("strip.mfx.1.5.0x"));
+    CHECK_FALSE(fxp::target("strip.mfx.-1.5.0"));
+    CHECK_FALSE(fxp::target("strip.mfx.1.255.0"));
+}
+
+TEST_CASE("Touch Arp: every scale maps the tonic and both directions in semitones", "[ribbon][midifx]")
+{
+    namespace a = model::touch;
+    // Independent expected pitches in persisted ID order, including the non-heptatonic scales.
+    const std::vector<int> tones[] = {{0, 2, 3, 5, 7, 8, 10},
+                                      {0, 2, 4, 5, 7, 9, 11},
+                                      {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
+                                      {0, 2, 3, 5, 7, 8, 11},
+                                      {0, 2, 3, 5, 7, 9, 11},
+                                      {0, 2, 3, 5, 7, 9, 10},
+                                      {0, 1, 3, 5, 7, 8, 10},
+                                      {0, 2, 4, 6, 7, 9, 11},
+                                      {0, 1, 3, 6, 7, 8, 11},
+                                      {0, 2, 4, 6, 8, 10},
+                                      {0, 1, 5, 7, 8},
+                                      {0, 3, 5, 7, 10},
+                                      {0, 2, 4, 7, 9},
+                                      {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}};
+    static_assert(std::size(tones) == a::ScaleCount);
+    for (int id = 0; id < a::ScaleCount; ++id)
+    {
+        CAPTURE(id);
+        const auto& notes = tones[id];
+        const int n = static_cast<int>(notes.size());
+        for (int d = -7; d <= 7; ++d)
+        {
+            const int k = (id == a::Reverse ? -d : d) + 2 * n;
+            const int expected = 65 + notes[static_cast<std::size_t>(k % n)] + (k / n - 2) * 12;
+            CHECK(a::transpose(65, 5, d, id) == expected);
+        }
+        for (int key = 0; key <= 127; ++key)
+        {
+            const int snapped = a::transpose(key, 5, 0, id);
+            CHECK((snapped >= 0 && snapped <= 127));
+            CHECK(std::ranges::find(notes, (snapped - 5 + 12) % 12) != notes.end());
+        }
+    }
+    CHECK(a::transpose(70, 0, 0, a::HarmonicMinor) == 71);
+    CHECK(a::transpose(63, 0, 0, a::Japanese) == 65);
+    CHECK(a::transpose(60, 0, 5, a::MinorPenta) == 72);
+    CHECK(a::transpose(60, 0, -5, a::MajorPenta) == 48);
+    CHECK(a::transpose(60, 0, -7, a::Japanese) == 43);
+    CHECK(a::transpose(0, 0, -1, a::Japanese) == -4);
+    CHECK(a::transpose(127, 7, 1, a::HarmonicMinor) == 129);
+}
+
+TEST_CASE("Touch Arp: live scale changes follow the clock without resetting the chord or marks", "[ribbon][midifx]")
+{
+    namespace a = model::touch;
+    Fx f;
+    f.track().midi.notes = {60, 3, 7, 10};
+    f.install();
+    auto& ribbon = armStrip(f);
+    engine::mod::RibbonBank bank;
+    bank.arp = ribbon.arp();
+    ribbon.onStrip(127, true);
+    const int scales[]{a::Minor,      a::Major,   a::Japanese,   a::HarmonicMinor,
+                       a::MinorPenta, a::Reverse, a::MajorPenta, a::Japanese};
+    const int offsets[]{0, 0, 0, 0, 1, 1, 1, -1};
+    const int expected[]{60, 64, 67, 71, 63, 62, 69, 68};
+    const auto gesture = ribbon.gesture();
+    // Use complete audio periods so the engine also publishes the UI feed.
+    engine::AudioIO period{};
+    period.frames = engine::kBlockFrames;
+    for (std::size_t i = 0; i < std::size(expected); ++i)
+    {
+        CAPTURE(i);
+        bank.arp[a::Scale] = scales[i];
+        bank.arp[a::Pitch] = offsets[i];
+        ribbon.setBank(0, bank);
+        CHECK(ribbon.gesture() == gesture);
+        while (f.r.frame() < (static_cast<double>(i) + .1) * kSps)
+        {
+            f.r.e->process(period);
+            f.r.drain();
+        }
+        const auto on = f.ons();
+        REQUIRE(on.size() == i + 1);
+        CHECK(on.back().bytes[1] == expected[i]);
+        CHECK(std::abs(static_cast<double>(on.back().frame - on.front().frame) - static_cast<double>(i) * kSps) <= 1);
+        const auto feed = f.r.e->uiFeed();
+        CHECK(feed.stripStep == static_cast<int>(i));
+        for (std::size_t j = 0; j <= i; ++j)
+            CHECK(feed.stripMarks[j].key == expected[j]);
+    }
+    f.r.blocks(74);
+    ribbon.onStrip(0, false);
+    f.r.blocks(1);
+    const auto off = f.r.sent(0x80);
+    const auto on = f.ons();
+    REQUIRE(off.size() == std::size(expected));
+    for (std::size_t i = 0; i < off.size(); ++i)
+    {
+        CHECK(off[i].bytes[1] == expected[i]);
+        CHECK(std::abs(static_cast<double>(off[i].frame - on[i].frame) - kSps * .95) <= 1);
+    }
+}
+
+TEST_CASE("Touch Arp: changing scales on HOLD keeps the original captured note", "[ribbon][midifx]")
+{
+    namespace a = model::touch;
+    Fx f;
+    f.install();
+    auto& ribbon = armStrip(f, true);
+    engine::mod::RibbonBank bank;
+    bank.arp = ribbon.arp();
+    f.r.blocks(1);
+    f.r.in(f.r.frame() + 1, {0x90, 70, 100});
+    ribbon.setHold(true);
+    ribbon.onStrip(96, true);
+    f.r.blocks(5);
+    ribbon.onStrip(0, false);
+    f.r.in(f.r.frame() + 1, {0x80, 70, 0});
+    for (int id : {a::HarmonicMinor, a::Japanese, a::Chromatic})
+    {
+        bank.arp[a::Scale] = id;
+        ribbon.setBank(0, bank);
+        f.r.blocks(86);
+    }
+    const auto on = f.ons();
+    REQUIRE(on.size() == 4);
+    CHECK(on[0].bytes[1] == 70);
+    CHECK(on[1].bytes[1] == 71);
+    CHECK(on[2].bytes[1] == 72);
+    CHECK(on[3].bytes[1] == 70);
+    ribbon.setHold(false);
+    f.r.blocks(100);
+    CHECK(f.ons().size() == 4);
+    CHECK(f.r.sent(0x80).size() == 4);
+}
+
+TEST_CASE("Touch Arp: root changes move the phrase on the next trigger without losing HOLD", "[ribbon][midifx]")
+{
+    namespace a = model::touch;
+    Fx f;
+    f.track().midi.notes = {60, 3, 7, 10};
+    f.install();
+    auto& ribbon = armStrip(f);
+    engine::mod::RibbonBank bank;
+    bank.arp = ribbon.arp();
+    ribbon.setHold(true);
+    ribbon.onStrip(87, true);
+    const auto gesture = ribbon.gesture();
+    engine::AudioIO period{};
+    period.frames = engine::kBlockFrames;
+    constexpr int choices[]{0, 3, 3, 3, 3, 6, 12, 0};
+    constexpr int expected[]{60, 65, 69, 72, 62, 68, 78, 70};
+    for (std::size_t i = 0; i < std::size(expected); ++i)
+    {
+        bank.arpRoot = choices[i];
+        ribbon.setBank(0, bank);
+        CHECK(ribbon.gesture() == gesture);
+        while (f.r.frame() < (static_cast<double>(i) + .15) * kSps)
+        {
+            f.r.e->process(period);
+            f.r.drain();
+        }
+        if (! i)
+            ribbon.onStrip(0, false);
+        const auto feed = f.r.e->uiFeed();
+        REQUIRE(feed.stripStep == static_cast<int>(i));
+        CHECK(feed.stripChord[0] == 60);
+        const auto ons = f.ons();
+        REQUIRE(ons.size() == i + 1);
+        CHECK(ons.back().bytes[1] == expected[i]);
+        CHECK(std::abs(static_cast<double>(ons.back().frame) - static_cast<double>(i) * kSps) <= 1);
+        for (std::size_t j = 0; j <= i; ++j)
+            CHECK(feed.stripMarks[j].key == expected[j]);
+    }
+    f.r.blocks(58);
+    ribbon.setHold(false);
+    f.r.blocks(100);
+    const auto on = f.ons(), off = f.r.sent(0x80);
+    REQUIRE(on.size() == std::size(expected));
+    REQUIRE(off.size() == on.size());
+    for (std::size_t i = 0; i < on.size(); ++i)
+    {
+        CHECK(off[i].bytes[1] == expected[i]);
+        CHECK(off[i].frame - on[i].frame == 3748);
+    }
+    CHECK(a::playKey(65, 5, 0, 0, a::Minor) == 65);
+    CHECK(a::playKey(65, 5, 1, 0, a::Minor) == 60);
+    CHECK(a::playKey(65, 5, 3, 1, a::Japanese) == 63);
+    CHECK(a::playKey(65, 5, 12, -1, a::MinorPenta) == 69);
+    CHECK(a::playKey(65, 5, 13, 0, a::Minor) == 65);
+    CHECK(a::playKey(-1, 0, 12, 0, a::Chromatic) == -1);
+    CHECK(a::playKey(127, 0, 12, 0, a::Chromatic) > 127);
 }

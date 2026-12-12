@@ -14,10 +14,12 @@
 #include "edit/CommandBus.h"
 #include "gui/screens/controllers/ControllersView.h"
 #include "gui/screens/touchstrip/TouchStripView.h"
-#include "hal/Input.h"
 #include "gui/screens/utility/UtilityView.h"
+#include "hal/Input.h"
 #include "model/Project.h"
+#include "params/MidiFxTarget.h"
 #include "params/Params.h"
+#include "services/store/ModelCodec.h"
 
 #include <catch_amalgamated.hpp>
 
@@ -137,7 +139,7 @@ TEST_CASE("SystemArea: TOUCH STRIP SETTING names the selected track's controls i
     REQUIRE(shell.open("utility.touchStrip.user1"));
     CHECK(hasText("FX1 › CUT OFF"));
     push();
-    REQUIRE(shell.topPopup() != nullptr);
+    REQUIRE(shell.topPopup() == nullptr); // inline picker
     CHECK(hasText("CUT OFF"));
     CHECK(hasText("GAIN"));
     CHECK_FALSE(hasText("FX PARAM"));
@@ -418,4 +420,198 @@ TEST_CASE("FILES: TRASH AUTO-EMPTY (UTILITY > SYSTEM) empties old Trash entries 
     REQUIRE(app.router().command({"system.files"})); // a second pass keeps the recent one
     CHECK(settle(1) == 1);
     fs::remove_all(root);
+}
+
+TEST_CASE("SystemArea: the strip preview omits duplicate and out-of-range pitches and respects AS-1 mono", "[ribbon]")
+{
+    Fixture f;
+    auto project = model::newProject();
+    auto& track = project->scenes[0].tracks[0];
+    track.type = model::TrackType::Midi;
+    track.midi.notes = {119, 8, 8, 9};
+    f.bus.replaceProject(std::move(project));
+    const auto& view = f.strip();
+    CHECK(view.trackNotes == 2);
+    CHECK(view.trackChord[0] == 119);
+    CHECK(view.trackChord[1] == 127);
+    track.midi.notes = {0, -1, 0, 7};
+    CHECK(f.strip().trackNotes == 2);
+    CHECK(view.trackChord[1] == 7);
+    track.type = model::TrackType::As1;
+    track.midi.synthPreset = model::kAs1SynthPreset;
+    CHECK(f.strip().trackNotes == 1);
+    track.midi.synthPreset = model::kGenericSynthPreset;
+    CHECK(f.strip().trackNotes == 2);
+}
+
+TEST_CASE("SystemArea: Touch Arp, MIDI FX and strip response survive save, undo and slot changes", "[ribbon]")
+{
+    namespace fx = params::midifx;
+    Fixture f;
+    auto project = model::newProject();
+    auto& track = project->scenes[0].tracks[0];
+    track.type = model::TrackType::Midi;
+    auto& slot = track.midiFx[0];
+    slot.type = static_cast<int>(fx::Type::Arp);
+    slot.values = fx::defaults(fx::Type::Arp);
+    f.bus.replaceProject(std::move(project));
+    const auto key = fx::keyOf({0, fx::Type::Arp, fx::arp::Rate});
+    f.context.rememberStrip(key);
+    const auto& choices = f.strip().fx;
+    REQUIRE(f.strip().recent == std::vector<std::string>{key});
+    const auto it = std::find_if(choices.begin(), choices.end(), [&](const auto& choice) { return choice.key == key; });
+    REQUIRE(it != choices.end());
+    const int code = it->code;
+    REQUIRE(f.router.command({"ribbon.assignFx", 1, 0, code}));
+    const auto& bank = f.bus.project().ribbon;
+    CHECK(bank.user[1][0].target == key);
+    CHECK(bank.user[1][0].bottom == .5);
+    REQUIRE(f.router.command({"ribbon.response", 8, 2, 3}));
+    REQUIRE(f.router.command({"ribbon.response", 8, 3, 80}));
+    REQUIRE(f.router.command({"ribbon.response", 8, 4, 1}));
+    REQUIRE(f.router.command({"ribbon.response", 8, 5, 0}));
+    CHECK(bank.user[1][0].disabled);
+    REQUIRE(f.router.command({"ribbon.preset", 1, 3}));
+    CHECK(bank.arp[1] == model::touch::preset(3));
+    CHECK(bank.arp[0] == model::touch::defaults);
+    CHECK(bank.user[1][0].top == .5);
+    CHECK(bank.user[1][0].curve == 3);
+    CHECK(bank.user[1][0].smoothMs == 80);
+    REQUIRE(f.router.command({"ribbon.arp", 1, model::touch::Scale, model::touch::Japanese}));
+    CHECK(bank.arp[1][model::touch::Scale] == model::touch::Japanese);
+    model::RibbonSettings result;
+    services::store::DecodeReport report;
+    const auto legacy = services::store::toCbor(bank);
+    REQUIRE(f.router.command({"ribbon.root", 1, 7}));
+    CHECK(bank.arpRoot[0] == 0);
+    CHECK(bank.arpRoot[1] == 7);
+    CHECK_FALSE(f.router.command({"ribbon.root", 1, 13}));
+    services::store::fromCbor(services::store::toCbor(bank), result, report);
+    CHECK(result.arpRoot == bank.arpRoot);
+    model::RibbonSettings old;
+    services::store::fromCbor(legacy, old, report);
+    CHECK(report.warnings.empty());
+    CHECK(old.arpRoot[1] == 0);
+    CHECK(old.arp == bank.arp);
+    f.bus.undo();
+    CHECK(bank.arpRoot[1] == 0);
+    CHECK(result.arp == bank.arp);
+    CHECK(result.user == bank.user);
+    f.bus.undo();
+    CHECK(bank.arp[1] == model::touch::preset(3));
+    f.bus.undo();
+    CHECK(bank.arp[1] == model::touch::defaults);
+    CHECK(bank.user[1][0].disabled);
+    f.bus.replaceProject(model::newProject());
+    CHECK_FALSE(f.router.command({"ribbon.assignFx", 0, 0, code}));
+    CHECK(f.strip().recent.empty());
+}
+
+TEST_CASE("SystemArea: touch-strip tiles, knob bindings, preset and duplicate focus", "[ribbon]")
+{
+    edit::CommandBus bus;
+    auto project = model::newProject();
+    auto& t = project->scenes[0].tracks[0];
+    t.type = model::TrackType::Midi;
+    t.midiFx[0].type = static_cast<int>(params::midifx::Type::Arp);
+    t.midiFx[0].values = params::midifx::defaults(params::midifx::Type::Arp);
+    bus.replaceProject(std::move(project));
+    app::GuiHost host(bus, nullptr, "");
+    auto& shell = host.shell();
+    shell.state().reduceMotion = true;
+    shell.state().stripMode = 2;
+    gui::DrawList draw;
+    double now = 1000;
+    const auto frame = [&]
+    {
+        draw.clear();
+        shell.frame(draw, now += 300);
+    };
+    const auto tap = [&](int x, int y)
+    {
+        host.touch({hal::TouchEvent::Kind::Down, x, y}, now++);
+        host.touch({hal::TouchEvent::Kind::Up, x, y}, now++);
+        frame();
+    };
+    REQUIRE(shell.open("utility.touchStrip.user1"));
+    frame();
+    tap(205, 170);
+    tap(443, 175); // rate
+    const auto& settings = bus.project().ribbon;
+    REQUIRE(settings.user[0][0].target == "strip.mfx.0.5.1");
+    shell.dispatch({hal::ControlEvent::Kind::Turn, hal::Control::Knob3, 2}, ++now);
+    CHECK(settings.user[0][0].curve == 2);
+    tap(188, 220);
+    tap(443, 175);
+    CHECK(settings.user[0][1].target.empty());
+    tap(510, 114); // Presets
+    tap(595, 190); // Rate arp
+    CHECK(settings.arp[0] == model::touch::preset(1));
+    shell.dispatch({hal::ControlEvent::Kind::Turn, hal::Control::Knob1, 2}, ++now);
+    CHECK(settings.arp[0][model::touch::Pitch] == 2);
+    shell.dispatch({hal::ControlEvent::Kind::Turn, hal::Control::Knob1, 1}, ++now);
+    CHECK(settings.arp[0][model::touch::Pitch] == 3);
+    bus.undo();
+    CHECK(settings.arp[0][model::touch::Pitch] == 0);
+    CHECK(settings.arp[0] == model::touch::preset(1));
+    CHECK(settings.user[0][0].target == "strip.mfx.0.5.1");
+    namespace a = model::touch;
+    constexpr int ids[] = {2, 1, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
+    frame();
+    const auto turn = [&](hal::Control knob, std::int16_t delta)
+    {
+        shell.dispatch({hal::ControlEvent::Kind::Turn, knob, delta}, ++now);
+        frame();
+    };
+    turn(hal::Control::Knob6, -2);
+    for (int i = 0; i < a::ScaleCount; ++i)
+    {
+        CAPTURE(i);
+        if (i)
+            turn(hal::Control::Knob6, 1);
+        CHECK(settings.arp[0][a::Scale] == ids[i]);
+        CHECK(shell.strip().model().columns[5].value == static_cast<float>(i));
+    }
+    tap(726, 375);
+    const int octaves = settings.arp[0][a::Octaves];
+    for (int k = 0; k < 12; ++k)
+    {
+        CAPTURE(k);
+        tap((371 + 78 * k) * 5 / 8, 208);
+        CHECK(settings.arpRoot[0] == k + 1);
+        CHECK(shell.strip().model().columns[4].value == static_cast<float>(k));
+    }
+    turn(hal::Control::Knob5, 1);
+    CHECK(settings.arpRoot[0] == 1);
+    turn(hal::Control::Knob5, -2);
+    CHECK(settings.arpRoot[0] == 11);
+    CHECK(settings.arp[0][a::Octaves] == octaves);
+    CHECK(settings.arpRoot[1] == 0);
+    CHECK(bus.project().scenes[0].tracks[0].midiScale.rootNote == 60);
+    tap(172, 208);
+    CHECK(settings.arpRoot[0] == 0);
+    for (int i = 0; i < a::ScaleCount; ++i)
+    {
+        CAPTURE(i);
+        tap((294 + 150 * (i % 7)) * 5 / 8, (418 + 98 * (i / 7)) * 5 / 8);
+        CHECK(settings.arp[0][a::Scale] == ids[i]);
+    }
+    turn(hal::Control::Selector, -3);
+    CHECK(settings.arp[0][a::Scale] == a::Japanese);
+    const auto pressSelector = [&]
+    {
+        shell.dispatch({hal::ControlEvent::Kind::Press, hal::Control::SelectorPush, 1}, ++now);
+        frame();
+    };
+    pressSelector();
+    pressSelector();
+    turn(hal::Control::Selector, 1);
+    CHECK(settings.arp[0][a::Scale] == a::MinorPenta);
+    shell.back();
+    frame();
+    CHECK(shell.current().id == "utility.touchStrip.user1");
+    turn(hal::Control::Knob5, 1);
+    CHECK(settings.arp[0][a::Octaves] == octaves + 1);
+    CHECK(settings.arpRoot[0] == 0);
+    CHECK(settings.arp[1] == a::defaults);
 }

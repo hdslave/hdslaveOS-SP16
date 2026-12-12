@@ -103,13 +103,15 @@ void stripValues(const model::Project& p, int scene, int track, const StripTake&
     std::size_t n = 0;
     for (const auto& item : items)
     {
-        const auto* spec = item.target.empty() ? nullptr : params::find(item.target);
+        const auto* spec = item.disabled || item.target.empty() ? nullptr : params::find(item.target);
         if (spec == nullptr || ! spec->has(params::kStripTarget) || std::find(seen.begin(), seen.begin() + n, spec) != seen.begin() + n)
             continue; // none, or a second item on one parameter (the first one acts)
         seen[n++] = spec;
         if (spec->key.starts_with("midi.") != noteOut(tr.type) || (noteOut(tr.type) && ! midiRowOn(p, scope, spec->key)))
             continue; // a MIDI row on a MIDI / AS-1 track (ACTIVE), the rest on the others
-        const float v01 = model::ribbon::userValue(s.position, static_cast<float>(item.bottom), static_cast<float>(item.top));
+        const float v01 = static_cast<float>(
+            item.bottom + (item.top - item.bottom) * static_cast<double>(model::touch::curve(
+                                                         model::ribbon::userValue(s.position, 0, 1), item.curve)));
         fn(spec->key, spec->clamp(spec->fromNormalised(static_cast<double>(v01))));
     }
 }

@@ -37,6 +37,64 @@ bool takesNotes(notes::TrackType t) noexcept
 std::int8_t semitonesOf(int key) noexcept { return static_cast<std::int8_t>(std::clamp(key, 0, 127) - 60); }
 } // namespace
 
+void Engine::beginTouchArp() noexcept
+{
+    const auto& pads = router_.padState();
+    const int t = pads.selected, scene = router_.scene();
+    const auto type = router_.settings(scene, t).type;
+    const bool plugin = type == notes::TrackType::Plugin;
+    const bool armed = ribbon_.arpArmed();
+    const bool enabled = armed && takesNotes(type) && ! xfader_.stripEnabled() && ! xyFx_.stripEnabled() &&
+                         (mixer_.audibleMask() & (1u << t)) != 0 && ! midi_.syncLost();
+    const bool changed = touchArp_.enabled() && (! enabled || ! touchArp_.matches(scene, t, plugin));
+    if (changed || (armed && ((! enabled && ribbon_.effectivePosition() >= 0) || ctx_.stoppedThisBlock ||
+                              ctx_.hardStopThisBlock || transport_.transport().restartedThisBlock() ||
+                              (transport_.locatedThisBlock() && ! ctx_.startedThisBlock))))
+    {
+        if (armed)
+            ribbon_.cancelPerformance();
+        touchArp_.interrupt();
+    }
+    touchArp_.arm(scene, enabled ? t : -1, enabled && ribbon_.arp()[model::touch::Source], plugin);
+}
+
+void Engine::renderTouchArp() noexcept
+{
+    if (touchArp_.enabled())
+    {
+        const int track = touchArp_.track();
+        notes::NoteEvent e{};
+        e.track = static_cast<std::uint8_t>(track);
+        e.velocity = 100;
+        auto chord = midi_.notePlay(e, router_.scene(), ctx_.bpm);
+        if (touchArp_.plugin())
+        {
+            const auto play = midi_.pluginPlay(e);
+            chord.keys = play.keys;
+            chord.velocity = play.velocity;
+        }
+        const auto& ts = router_.settings(router_.scene(), track);
+        touchArp_.render(mfx_.context(), ribbon_.arp(), ribbon_.effectivePosition(), ribbon_.gesture(), chord.keys,
+                         chord.velocity, ts.midiRoot % 12, ribbon_.hold(), ribbon_.arpRoot());
+    }
+    else
+    {
+        touchArp_.render(mfx_.context(), ribbon_.arp(), -1, 0, {}, 0, 0, false);
+    }
+    if ((touchArp_.cut() || touchArp_.fired()) && touchPlugin_.id)
+    {
+        touchPlugin_.kind = mfx::Off;
+        touchPlugin_.off = touchArp_.cut() ? 0 : touchArp_.hit().off;
+        midiFxPluginOut(touchPlugin_);
+        touchPlugin_ = {};
+    }
+    if (touchArp_.fired() && touchArp_.plugin())
+    {
+        touchPlugin_ = touchArp_.hit();
+        midiFxPluginOut(touchPlugin_);
+    }
+}
+
 void Engine::stepMidiFxBegin() noexcept
 {
     const auto& tm = b_->timing;
@@ -112,7 +170,7 @@ void Engine::stepMidiFx() noexcept
                 continue;
             }
             const bool on = e.kind == notes::NoteKind::On || e.kind == notes::NoteKind::Half;
-            if (e.dry || (! on && e.kind != notes::NoteKind::Off))
+            if (e.stripKey || e.dry || (! on && e.kind != notes::NoteKind::Off))
                 continue;
             const bool fromSeq = e.source == notes::NoteSource::Sequencer || e.source == notes::NoteSource::Retrigger;
             mfx::Ev x;
@@ -229,7 +287,7 @@ void Engine::stepMidiFx() noexcept
                 mfx_.input(x);
             }
         }
-        mfx_.run();
+        mfx_.run(ribbon_.userBank() >= 0 ? &ribbon_ : nullptr);
         for (const auto& ev : mfx_.outputs())
             if (router_.settings(scene, ev.track).type == notes::TrackType::Plugin)
                 midiFxPluginOut(ev);
@@ -250,6 +308,7 @@ void Engine::stepMidiFx() noexcept
         off.frame = static_cast<std::uint8_t>(std::clamp<std::int64_t>(n.at - t0, 0, kBlockFrames - 1));
         sources_.pushGenerated(off);
     }
+    renderTouchArp();
     mfx_.endBlock();
 }
 

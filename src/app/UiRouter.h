@@ -85,6 +85,10 @@ struct AppContext
     std::map<std::string, std::string, std::less<>> audioOverrides;
     std::function<std::string()> spanteStatus;
     std::function<void()> exitToBootmenu;
+    std::function<void(int)> stripMode;
+    std::vector<std::string> stripRecent;
+    std::uint64_t stripGeneration = 0;
+    void rememberStrip(std::string key);
     std::function<bool(const std::filesystem::path&, std::function<void()>)> trashSample;
     std::function<bool(const std::filesystem::path&)> openChop;
     std::function<void(std::string_view, base::Scope, double)> motionGesture;

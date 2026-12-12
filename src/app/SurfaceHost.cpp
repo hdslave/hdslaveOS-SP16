@@ -79,7 +79,8 @@ public:
     void open(Destination d) override
     {
         // The breadcrumb's parent first, so BACK returns there (UI-403).
-        const std::string_view parent = (d == Destination::SceneManager || d == Destination::Generate)
+        const std::string_view parent = (d == Destination::SceneManager || d == Destination::Generate ||
+                                         d == Destination::TouchStrip)
                                             ? std::string_view {}
                                         : d == Destination::LiveSampling || (d == Destination::SetScale && noteTrack())
                                             ? std::string_view("track.menu")
@@ -169,6 +170,8 @@ private:
     {
         switch (d)
         {
+        case Destination::TouchStrip:
+            return "utility.touchStrip.live";
         case Destination::SceneManager: return "sceneManager";
         case Destination::SetScale: return noteTrack() ? "track.setScaleMidi" : "track.playback.setScale";
         case Destination::SetSlice: return "track.playback.setSlice";
@@ -368,6 +371,8 @@ bool SurfaceHost::frame(double nowMs, const engine::UiFeed* feed)
     // The status row: REC armed, the pads' MUTE / SOLO badge.
     auto& st = shell_.state();
     st.recArmed = perf_.recArmed();
+    st.stripMode = perf_.stripMode();
+    st.stripHold = perf_.stripHold();
     st.stripScratch = perf_.stripScratch();
     using View = gui::UiState::PadMuteView;
     st.padMuteView = router_.pads().latching()                        ? View::Latch // mute latch: MUTE + TRACK held

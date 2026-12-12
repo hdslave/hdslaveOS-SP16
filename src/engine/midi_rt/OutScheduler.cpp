@@ -139,6 +139,33 @@ void OutScheduler::note(int port, int ch, int note, int vel, std::int64_t t, std
                                                    static_cast<std::int8_t>(owner)};
 }
 
+// Retrigger replaces the pending off, including its strip tag. Lifting cannot cut a newer regular note.
+void OutScheduler::stripNote(int port, int ch, int key, int vel, std::int64_t frame, std::int64_t length,
+                             int owner) noexcept
+{
+    if (port < 0 || port >= kMaxPorts || ch < 0 || ch >= kChannels || key < 0 || key > 127 || sounding(port, ch, key))
+        return;
+    if (numOffs_ == kMaxPendingOffs || numEvents_ >= kMaxBlockEvents - 1)
+    {
+        ++dropped_;
+        return;
+    }
+    note(port, ch, key, vel, frame, length, owner);
+    offs_[static_cast<std::size_t>(numOffs_ - 1)].strip = true;
+}
+void OutScheduler::endStrip(std::int64_t frame) noexcept
+{
+    for (int i = numOffs_ - 1; i >= 0; --i)
+    {
+        const auto o = offs_[static_cast<std::size_t>(i)];
+        if (! o.strip)
+            continue;
+        if (numEvents_ == kMaxBlockEvents)
+            continue;
+        noteOff(o.port, o.ch, o.note, std::min(frame, o.at));
+    }
+}
+
 void OutScheduler::noteOff(int port, int ch, int note, std::int64_t t) noexcept
 {
     ch &= kChannels - 1;

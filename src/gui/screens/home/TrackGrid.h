@@ -21,6 +21,7 @@ public:
     bool handle(const hal::ControlEvent&, UiContext&) override;
     bool dirty(double nowMs) const override;
     const StripSpec* contextualStrip() const override;
+    std::string_view stripTab() const override;
     // The tile model of track t at nowMs (also used by the tests).
     TrackTileModel model(int track, const UiContext&) const noexcept;
 

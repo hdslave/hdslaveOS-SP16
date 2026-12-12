@@ -14,7 +14,7 @@ using Kind = hal::ControlEvent::Kind;
 
 constexpr std::string_view destinationName(Destination d) noexcept
 {
-    constexpr std::string_view names[] = {"sceneManager", "setScale", "setSlice", "liveSampling", "generate"};
+    constexpr std::string_view names[] = {"sceneManager", "setScale", "setSlice", "liveSampling", "generate", "touchStrip"};
     return names[static_cast<int>(d)];
 }
 
@@ -343,12 +343,21 @@ void InputRouter::route(const hal::ControlEvent& e, double nowMs)
             perf_.erase(shell_.selectedTrack(), press);
         return;
     case Control::StripMode:
-        if (press)
+        if (press && ! stripModeSource_)
         {
+            stripModeSource_ = e.source;
             if (shift_)
                 perf_.toggleScratchMode();
             else
+                stripModeDueMs_ = nowMs + kStripEditorHoldMs;
+        }
+        else if (release && stripModeSource_ == e.source)
+        {
+            checkStripMode(nowMs); // a long hold can end between UI frames
+            if (stripModeDueMs_ >= 0)
                 perf_.nextStripMode();
+            stripModeDueMs_ = -1;
+            stripModeSource_.reset();
             trace("RIBBON mode %d", perf_.stripMode());
         }
         return;
@@ -389,8 +398,18 @@ void InputRouter::route(const hal::ControlEvent& e, double nowMs)
     shell_.forward(e, nowMs);
 }
 
+void InputRouter::checkStripMode(double nowMs)
+{
+    if (stripModeDueMs_ < 0 || nowMs < stripModeDueMs_)
+        return;
+    stripModeDueMs_ = -1;
+    if (! shell_.showing(Destination::TouchStrip))
+        shell_.open(Destination::TouchStrip);
+}
+
 void InputRouter::frame(double nowMs)
 {
+    checkStripMode(nowMs);
     pads_.tick(nowMs);
     updateSilence(); // the screen changed without a key (touch)
     if (usbStopDownMs_ >= 0 && ! ejected_ && nowMs - usbStopDownMs_ >= kSafeEjectHoldMs)

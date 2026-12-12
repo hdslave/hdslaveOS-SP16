@@ -49,6 +49,7 @@
 #include "engine/notes/TrackSettings.h"
 #include "model/Enums.h"
 #include "model/RibbonLaw.h"
+#include "params/MidiFxTarget.h"
 
 #include <array>
 #include <cstdint>
@@ -63,6 +64,16 @@ struct RibbonItem
 {
     params::ParamId target = kNoDest; // kNoDest = empty slot
     float bottom01 = 0.0f, top01 = 1.0f;
+    params::midifx::Target fx{};
+    int curve = 0, smoothMs = 0;
+    friend bool operator==(const RibbonItem&, const RibbonItem&) = default;
+};
+
+struct RibbonBank
+{
+    model::touch::Arp arp = model::touch::defaults;
+    std::array<RibbonItem, model::kRibbonItems> items{};
+    int arpRoot = 0;
 };
 
 class Ribbon
@@ -94,6 +105,16 @@ public:
     void setRepeatPriority(RepeatPriority priority) noexcept { repeatPriority_ = priority; }
     void setPitchRange(int bottomCents, int topCents) noexcept;
     void setItem(int set, int item, const UserItem&) noexcept;
+    void setBank(int set, const RibbonBank& bank) noexcept;
+    int userBank() const noexcept { return mode_ == Mode::User1 ? 0 : mode_ == Mode::User2 ? 1 : -1; }
+    const model::touch::Arp& arp() const noexcept { return arp_[mode_ == Mode::User2 ? 1 : 0]; }
+    int arpRoot() const noexcept { return arpRoot_[mode_ == Mode::User2 ? 1 : 0]; }
+    bool arpArmed() const noexcept { return userBank() >= 0 && arp()[model::touch::Enabled]; }
+    void advanceUser() noexcept;
+    float mapped(int i) const noexcept { return mapped_[static_cast<std::size_t>(i)]; }
+    void cancelPerformance() noexcept;
+    std::uint32_t gesture() const noexcept { return gesture_; }
+    bool mapFx(int track, int slot, params::midifx::Type type, params::midifx::Values& values) const noexcept;
     // The AT MAPPINGS of the enabled tracks (ModSource::AftertouchMappings): pressure 0–127 per track with the
     // places' built-in fade, or the followed pressure 0–1 (PressureFollow::held) with the AT ATTACK / RELEASE times.
     void publishPadMappings(ModMatrix&, std::span<const std::uint8_t> pressure, std::uint16_t enabled) noexcept;
@@ -199,6 +220,12 @@ private:
     static constexpr params::ParamId pitchId_ = params::ParamId::PlaybackPitch;
     double sampleRate_ = base::kEngineRate;
 
+    std::array<model::touch::Arp, 2> arp_{model::touch::defaults, model::touch::defaults};
+    std::array<int, model::kRibbonUserSets> arpRoot_{};
+    std::array<float, model::kRibbonItems> mapped_{};
+    int smoothingBank_ = -1;
+    bool blocked_ = false;
+    std::uint32_t gesture_ = 0;
     Mode mode_ = Mode::Pitch;
     ApplyTo applyTo_ = ApplyTo::HeldPads;
     RepeatZones repeatZones_ = RepeatZones::Four;

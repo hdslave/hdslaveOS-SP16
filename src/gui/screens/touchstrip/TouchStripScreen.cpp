@@ -36,6 +36,7 @@ namespace gui::screens
 {
 namespace touchstrip
 {
+std::unique_ptr<Widget> performance(const BodyArgs&, int);
 namespace
 {
 namespace tk = ::gui::tokens;
@@ -369,7 +370,7 @@ std::unique_ptr<Widget> makeTouchStrip(const ScreenSpec& s, const BodyArgs& a)
 {
     if (s.id == "utility.aftertouch")
         return std::make_unique<TouchStripBody>(a, kAftertouchMappingBank);
-    return std::make_unique<TouchStripBody>(a, s.id == "utility.touchStrip.user2" ? 1 : 0);
+    return performance(a, s.id == "utility.touchStrip.live" ? -1 : s.id == "utility.touchStrip.user2" ? 1 : 0);
 }
 
 constexpr RailItemSpec kStripRail[] = {{RailItemSpec::Kind::Button, "DELETE"}};
@@ -379,22 +380,15 @@ constexpr RailItemSpec kStripRail[] = {{RailItemSpec::Kind::Button, "DELETE"}};
 void registerTouchStrip(ScreenRegistry& screens, BodyRegistry& bodies)
 {
     bodies.add("TouchStripSetting", &touchstrip::makeTouchStrip);
-    screens.add(ScreenSpec {.id = "utility.touchStrip.user1",
-                            .title = "TOUCH STRIP SETTING (USER1)",
-                            .parent = "utility.pads",
-                            .body = BodyTemplate::RailContent,
-                            .contextBar = ContextBarKind::Menu,
-                            .rail = touchstrip::kStripRail,
-                            .bodyComponent = "TouchStripSetting",
-                            .strip = {"USER1", {"ribbon.userBottom", "ribbon.userTop", "", "", "", ""}}});
-    screens.add(ScreenSpec {.id = "utility.touchStrip.user2",
-                            .title = "TOUCH STRIP SETTING (USER2)",
-                            .parent = "utility.pads",
-                            .body = BodyTemplate::RailContent,
-                            .contextBar = ContextBarKind::Menu,
-                            .rail = touchstrip::kStripRail,
-                            .bodyComponent = "TouchStripSetting",
-                            .strip = {"USER2", {"ribbon.userBottom", "ribbon.userTop", "", "", "", ""}}});
+    for (const auto id : {"utility.touchStrip.user1", "utility.touchStrip.user2", "utility.touchStrip.live"})
+        screens.add(ScreenSpec{.id = id,
+                               .title = "TOUCH STRIP",
+                               .parent = std::string_view(id) == "utility.touchStrip.live" ? "home" : "utility.pads",
+                               .body = BodyTemplate::Full,
+                               .contextBar = ContextBarKind::TrackContext,
+                               .rail = {},
+                               .bodyComponent = "TouchStripSetting",
+                               .strip = {.tab = "TOUCH STRIP", .columns = {}}});
     screens.add(ScreenSpec {.id = "utility.aftertouch",
                             .title = "AFTERTOUCH SETTING",
                             .parent = "utility.pads",

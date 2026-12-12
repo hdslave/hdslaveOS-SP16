@@ -231,3 +231,30 @@ BENCH(engine_midifx_16_tracks, 60000)
     e->sequencer().install(0, 0, nullptr);
     engine::seq::destroyPattern(pd);
 }
+
+BENCH(engine_touch_arp, 60000)
+{
+    auto e = std::make_unique<Engine>();
+    e->prepare(engine::EngineConfig{});
+    auto p = model::newProject();
+    auto& tr = p->scenes[0].tracks[0];
+    tr.type = model::TrackType::Midi;
+    tr.midi.notes = {60, 3, 7, 10};
+    e->installScene(*engine::scene::buildSceneImage(*p, 0, e->fx()));
+    engine::mod::RibbonBank bank;
+    bank.arp = model::touch::preset(1);
+    bank.items[0].target = params::ParamId::Cc1P3Value;
+    bank.items[0].smoothMs = 20;
+    auto& ribbon = e->ribbon();
+    ribbon.setBank(0, bank);
+    ribbon.setMode(model::ribbon::Mode::User1);
+    int phase = 0;
+    state.run(
+        [&]
+        {
+            phase = (phase + 1) & 127;
+            ribbon.onStrip(phase, true);
+            e->processBlock();
+            bench::doNotOptimize(e->touchArp().playhead());
+        });
+}

@@ -6,6 +6,7 @@
 
 #include "base/Limits.h"
 #include "model/Scene.h"
+#include "model/TouchArp.h"
 
 #include <array>
 #include <memory>
@@ -54,6 +55,8 @@ struct RibbonItem
 {
     std::string target {}; // parameter key ("" = none)
     double top = 1.0, bottom = 0.0;
+    int curve = 0, smoothMs = 0;
+    bool disabled = false;
     int release = 0; // AFTERTOUCH SETTING places: AT RELEASE choice (model/AftertouchLaw.h), 0 = the project's
     Unknown unknown {};
     friend bool operator== (const RibbonItem&, const RibbonItem&) = default;
@@ -66,6 +69,8 @@ inline constexpr int kAftertouchMappings = kRibbonUserSets;
 struct RibbonSettings // RibbonData
 {
     std::array<std::array<RibbonItem, kRibbonItems>, kRibbonUserSets> user {};
+    std::array<touch::Arp, kRibbonUserSets> arp{touch::defaults, touch::defaults};
+    std::array<int, kRibbonUserSets> arpRoot{}; // 0 follows the track, 1..12 select C..B
     std::array<RibbonItem, kRibbonItems> aftertouch {};
     auto& mappings(int bank) noexcept
     {

@@ -146,6 +146,14 @@ void Ribbon::onPadPressure(int pad, int pressure, const notes::PadState& pads) n
 
 void Ribbon::onStrip(int position, bool contact) noexcept
 {
+    if (blocked_)
+    {
+        if (! contact)
+            blocked_ = false;
+        return;
+    }
+    if (contact && ! contact_ && ! latched_)
+        ++gesture_;
     const int p = model::ribbon::clampPosition(position);
     if (! contact)
     {
@@ -196,6 +204,9 @@ void Ribbon::setMode(Mode m) noexcept
 {
     if (m == mode_)
         return;
+    if (arpArmed() || ((m == Mode::User1 || m == Mode::User2) && arp_[m == Mode::User2 ? 1 : 0][model::touch::Enabled]))
+        cancelPerformance();
+    smoothingBank_ = -1;
     mode_ = m;
     hold_ = false; // RIB-005: changing MODE cancels HOLD
     releaseAll();
@@ -251,7 +262,7 @@ void Ribbon::setItem(int set, int item, const UserItem& it) noexcept
     const bool padMappings = set == model::kAftertouchMappings;
     UserItem& dst = items_[static_cast<std::size_t>(padMappings ? set : (set & 1))]
                          [static_cast<std::size_t>(item & (model::ribbon::kUserItems - 1))];
-    dst.target = it.target;
+    dst = it;
     dst.bottom01 = clamp01(it.bottom01);
     dst.top01 = clamp01(it.top01);
     if (padMappings)
@@ -562,7 +573,7 @@ void Ribbon::observe(std::span<const notes::NoteEvent> events, const notes::PadS
     std::uint16_t targets = 0;
     if (effectivePosition() >= 0 && mode_ != Mode::Repeat)
     {
-        switch (applyTo_)
+        switch (arpArmed() ? ApplyTo::SelectedTrack : applyTo_)
         {
             case ApplyTo::HeldPads:
                 if (hold_)
@@ -600,9 +611,92 @@ int Ribbon::wanted(std::array<Out, kMaxOut>& out) const noexcept
         for (int j = 0; j < n && ! dup; ++j)
             dup = out[static_cast<std::size_t>(j)].dest == it.target;
         if (! dup)
-            out[static_cast<std::size_t>(n++)] = {it.target, model::ribbon::userValue(p, it.bottom01, it.top01), true};
+            out[static_cast<std::size_t>(n++)] = {it.target,
+                                                  smoothingBank_ == userBank()
+                                                      ? mapped_[static_cast<std::size_t>(&it - set.data())]
+                                                      : model::ribbon::userValue(p, it.bottom01, it.top01),
+                                                  true};
     }
     return n;
+}
+void Ribbon::cancelPerformance() noexcept
+{
+    blocked_ = blocked_ || contact_;
+    contact_ = false;
+    // Cancel the latched position. The physical HOLD switch stays enabled until MODE or HOLD changes.
+    smoothingBank_ = -1;
+    releaseAll();
+    ++gesture_;
+}
+
+void Ribbon::setBank(int set, const RibbonBank& bank) noexcept
+{
+    if (set < 0 || set >= model::kRibbonUserSets)
+        return;
+    auto& a = arp_[static_cast<std::size_t>(set)];
+    auto next = model::touch::sanitize(bank.arp);
+    if (userBank() == set && (a[model::touch::Enabled] != next[model::touch::Enabled] ||
+                              a[model::touch::Source] != next[model::touch::Source]))
+        cancelPerformance();
+    a = next;
+    arpRoot_[static_cast<std::size_t>(set)] = bank.arpRoot;
+    // An arp edit arrives as a whole bank. Keep ongoing mapping ramps at their current values.
+    if (items_[static_cast<std::size_t>(set)] == bank.items)
+        return;
+    for (int i = 0; i < model::kRibbonItems; ++i)
+        setItem(set, i, bank.items[static_cast<std::size_t>(i)]);
+    if (set == userBank())
+        smoothingBank_ = -1;
+}
+
+void Ribbon::advanceUser() noexcept
+{
+    const int bank = userBank(), p = effectivePosition();
+    if (bank < 0 || p < 0)
+    {
+        smoothingBank_ = -1;
+        return;
+    }
+    for (int i = 0; i < model::kRibbonItems; ++i)
+    {
+        const auto& row = item(bank, i);
+        if (row.target == kNoDest && ! row.fx)
+            continue;
+        const float t = model::touch::curve(static_cast<float>(p) / kMaxLevel, row.curve);
+        const float desired = row.bottom01 + (row.top01 - row.bottom01) * t;
+        float& v = mapped_[static_cast<std::size_t>(i)];
+        const float amount =
+            row.smoothMs > 0 && smoothingBank_ == bank
+                ? static_cast<float>(kBlockFrames / (kBlockFrames + 0.001 * sampleRate_ * row.smoothMs))
+                : 1.0f;
+        if (v != desired)
+        {
+            v = amount >= 1.0f || std::fabs(v - desired) < 0.0001f ? desired : v + amount * (desired - v);
+            dirty_ = true;
+        }
+    }
+    smoothingBank_ = bank;
+}
+
+bool Ribbon::mapFx(int track, int slot, params::midifx::Type type, params::midifx::Values& values) const noexcept
+{
+    namespace fx = params::midifx;
+    const int bank = userBank();
+    if (bank < 0 || ! (targets_ & (1u << track)) || effectivePosition() < 0)
+        return false;
+    bool any = false;
+    for (int i = 0; i < model::kRibbonItems; ++i)
+    {
+        const auto x = item(bank, i).fx;
+        if (x.slot != slot || x.type != type || ! fx::shown(type, x.knob, values))
+            continue;
+        const auto& spec = fx::def(type)->values[static_cast<std::size_t>(x.knob)];
+        const float t = type == fx::Type::Arp && x.knob == fx::arp::Rate ? 1.0f - mapped(i) : mapped(i);
+        values[static_cast<std::size_t>(x.knob)] =
+            spec.lo + static_cast<int>(std::lround(t * static_cast<float>(spec.hi - spec.lo)));
+        any = true;
+    }
+    return any;
 }
 void Ribbon::exchangeTracks(int a, int b) noexcept
 {

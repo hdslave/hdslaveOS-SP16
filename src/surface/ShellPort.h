@@ -19,6 +19,7 @@ enum class Destination : std::uint8_t
     SetSlice,     // SHIFT + lit SLICE
     LiveSampling, // SHIFT + TRACK
     Generate,     // SHIFT + STRIP HOLD
+    TouchStrip,   // hold strip MODE
 };
 
 // Controls the current screen takes for itself (its body handles them; the surface leaves them alone).

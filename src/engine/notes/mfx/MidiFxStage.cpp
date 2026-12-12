@@ -2,6 +2,7 @@
 #include "engine/notes/mfx/MidiFxStage.h"
 
 #include "engine/ExchangeBits.h"
+#include "engine/mod/Ribbon.h"
 #include "engine/notes/mfx/effects/Shift.h"
 
 #include <utility>
@@ -118,7 +119,7 @@ void MidiFxStage::input(const Ev& e) noexcept
         ++drops_;
 }
 
-void MidiFxStage::run() noexcept
+void MidiFxStage::run(const mod::Ribbon* ribbon) noexcept
 {
     for (int t = 0; t < base::kTracks; ++t)
     {
@@ -148,7 +149,18 @@ void MidiFxStage::run() noexcept
             }
             sl.queue.n = w;
             if (sl.kernel != nullptr && sl.kernel->process != nullptr)
-                sl.kernel->process(sl.state, sl.values, ctx_, sl.rng, cur, nc, em);
+            {
+                const int* values = sl.values;
+                fxp::Values modulated;
+                if (ribbon && (ribbon->targetTracks() & (1u << t)))
+                {
+                    std::copy_n(sl.values, kValues, modulated.begin());
+                    const int slot = static_cast<int>(&sl - &chains_[ti(t)].slot[0]);
+                    if (ribbon->mapFx(t, slot, sl.kernel->type, modulated))
+                        values = modulated.data();
+                }
+                sl.kernel->process(sl.state, values, ctx_, sl.rng, cur, nc, em);
+            }
             else
                 for (int i = 0; i < nc; ++i)
                     em.now(cur[i]);

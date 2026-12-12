@@ -161,23 +161,24 @@ struct ControlMsg
 
 enum class InstallKind : std::uint8_t
 {
-    Scene,       // scene::SceneImage (copied into the mirror, then retired)
-    Pattern,     // seq::PatternData of (scene, index = pattern)
-    Motion,      // mod::MotionSet of (scene, index = pattern)
-    Sample,      // voice::SampleBuffer of (scene, index = track): a retained reference the engine adopts
-    SliceMap,    // voice::SliceMap (model::slice::SliceTable) of (scene, index = track)
-    CaptureHub,  // base::capture::CaptureHub (refcounted; destroy = its release)
-    Chain,       // seq::ChainPlan
-    Arrangement, // seq::ArrangementPlan
-    FxInstance,  // fx::EffectBase prepared for (scene = FX slot, index = type), D7 (EngineBridge::prefetchFx)
-    Instrument,  // sources::InstrumentSource of (scene, index = track): a PLUGIN track's instrument (plan §10.2)
-    Preview,     // voice::SampleBuffer for the BROWSE preview voice (LIB-011): a retained reference, null = stop
-    FxPlugin,    // fxbank::FxPlugin of (scene, index = FX slot): a PLUGIN slot's hosted effect (plan §10.2)
+    Scene,         // scene::SceneImage (copied into the mirror, then retired)
+    Pattern,       // seq::PatternData of (scene, index = pattern)
+    Motion,        // mod::MotionSet of (scene, index = pattern)
+    Sample,        // voice::SampleBuffer of (scene, index = track): a retained reference the engine adopts
+    SliceMap,      // voice::SliceMap (model::slice::SliceTable) of (scene, index = track)
+    CaptureHub,    // base::capture::CaptureHub (refcounted; destroy = its release)
+    Chain,         // seq::ChainPlan
+    Arrangement,   // seq::ArrangementPlan
+    FxInstance,    // fx::EffectBase prepared for (scene = FX slot, index = type), D7 (EngineBridge::prefetchFx)
+    Instrument,    // sources::InstrumentSource of (scene, index = track): a PLUGIN track's instrument (plan §10.2)
+    Preview,       // voice::SampleBuffer for the BROWSE preview voice (LIB-011): a retained reference, null = stop
+    FxPlugin,      // fxbank::FxPlugin of (scene, index = FX slot): a PLUGIN slot's hosted effect (plan §10.2)
     TrackExchange, // bridge::TrackExchange: two tracks of a scene exchanged, with the scene's image, patterns and
                    // motion sets, all applied in one block (TRACK SETTING swap)
     WaveTable,     // voice::wave::WaveTableRef of (scene, index = track): TIME STRETCH WAVE's table, null = none
     FxSpare,       // fx::EffectBase prepared for (scene = insert FX slot, index = type): its RING spare
     LiveSample,    // Sample while the sounding take stays alive until its next loop retrigger
+    RibbonBank,    // one complete USER bank and its performance controls
     FxSettings,    // one fxbank::FxSlotSettings of (scene, index = FX slot), copied and retired
 };
 

@@ -7,6 +7,7 @@
 #pragma once
 
 #include "model/Project.h"
+#include "params/MidiFxTarget.h"
 
 #include <array>
 #include <cstdint>
@@ -38,11 +39,15 @@ public:
     {
         int target = -1; // ParamId, −1 = empty
         float bottom = 0.0f, top = 1.0f;
+        params::midifx::Target fx{};
+        int curve = 0, smoothMs = 0;
         friend bool operator== (const Place&, const Place&) = default;
     };
     struct Config
     {
         std::array<std::array<Place, model::kRibbonItems>, model::kRibbonUserSets + 1> user {};
+        std::array<model::touch::Arp, 2> arp{model::touch::defaults, model::touch::defaults};
+        std::array<int, model::kRibbonUserSets> arpRoot{};
         int applyTo = 1, metronomeVolume = 100;
         int repeatZones = 0, repeatPriority = 0;
         bool restartLfos = true, scratchDirect = false;

@@ -888,7 +888,7 @@ ir::Project toIr(Ctx& c, const model::Project& p, const model::Project* baseline
             const auto& in = p.ribbon.user[u][k];
             auto& item = rb.user[u][k] ? *rb.user[u][k] : rb.user[u][k].emplace();
             const bool asString = item.target && item.target->t == Var::T::String;
-            if (in.target.empty())
+            if (in.target.empty() || in.disabled || in.target.starts_with("strip.mfx."))
                 item.target = asString ? Var::ofString("") : Var::ofInt(255);
             else if (asString)
                 item.target = Var::ofString(in.target);

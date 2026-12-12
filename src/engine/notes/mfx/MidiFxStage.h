@@ -26,6 +26,10 @@
 #include <cstdint>
 #include <span>
 
+namespace engine::mod
+{
+class Ribbon;
+}
 namespace engine::notes::mfx
 {
 struct SlotImage
@@ -65,7 +69,7 @@ public:
     bool routes(int track) const noexcept { return ((run_ >> track) & 1u) != 0; }
     std::uint16_t routed() const noexcept { return run_; }
     void input(const Ev&) noexcept; // one of this block's notes of a routed track
-    void run() noexcept;            // every routed chain over this block's inputs → outputs()
+    void run(const mod::Ribbon* ribbon = nullptr) noexcept; // every routed chain over this block's inputs → outputs()
     std::span<const Ev> outputs() const noexcept { return {merged_.data(), static_cast<std::size_t>(nMerged_)}; }
     void endBlock() noexcept;       // the next block's countdowns
     // A track's chain dropped (choke, ALL NOTES OFF, type change): queues cleared, effect states reset.

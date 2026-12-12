@@ -15,6 +15,7 @@
 //   frame     UTILITY › CPU TEMP: the status row's temperature readout (app/TemperatureReadout)
 //
 // The values of the pages are the settings layer's (app/SettingsValues, domain/SystemSettings), not served here.
+#include "app/EngineHost.h"
 #include "app/ExtAudioHost.h"
 #include "app/MidiHost.h"
 #include "app/SettingsValues.h"
@@ -29,6 +30,8 @@
 #include "base/FxSlot.h"
 #include "base/Log.h"
 #include "base/os/Time.h"
+#include "domain/MidiFxEdits.h"
+#include "domain/Recorder.h"
 #include "domain/SystemSettings.h"
 #include "edit/CommandBus.h"
 #include "engine/fx/FxModel.h"
@@ -42,6 +45,7 @@
 #include "hal/Platform.h"
 #include "midi/Profiles.h"
 #include "model/Project.h"
+#include "params/MidiFxTarget.h"
 #include "params/Params.h"
 
 #include <algorithm>
@@ -58,8 +62,23 @@
 
 namespace app
 {
+void AppContext::rememberStrip(std::string key)
+{
+    if (! bus)
+        return;
+    if (stripGeneration != bus->generation())
+        stripRecent.clear();
+    stripGeneration = bus->generation();
+    std::erase(stripRecent, key);
+    stripRecent.insert(stripRecent.begin(), std::move(key));
+    constexpr std::size_t recentLimit = 6;
+    if (stripRecent.size() > recentLimit)
+        stripRecent.resize(recentLimit);
+}
 namespace
 {
+namespace mfx = params::midifx;
+
 namespace utility = gui::screens::utility;
 namespace touchstrip = gui::screens::touchstrip;
 namespace calibration = gui::screens::touchcal;
@@ -247,6 +266,20 @@ public:
         return &v;
     }
 
+    const model::touch::Arp* armedArp() const
+    {
+        const auto* state = ctx_.state();
+        if (! state || ! ctx_.bus || ! ctx_.engine || state->stripMode < 2 || state->stripMode > 3)
+            return nullptr;
+        const auto& arp = ctx_.bus->project().ribbon.arp[static_cast<std::size_t>(state->stripMode - 2)];
+        if (! arp[model::touch::Enabled])
+            return nullptr;
+        const auto feed = ctx_.engine->feed();
+        return feed.stripArmed && feed.stripBank == state->stripMode - 2 && feed.stripTrack + 1 == state->selectedTrack
+                   ? &arp
+                   : nullptr;
+    }
+
     const touchstrip::TouchStripView* stripView()
     {
         static_assert(touchstrip::kAftertouchMappingBank == model::kAftertouchMappings);
@@ -257,6 +290,33 @@ public:
                                 ? ctx_.host->viewAs<gui::screens::SynthCcNames>(gui::screens::kSynthCcNamesView)
                                 : nullptr;
         auto& v = strip_;
+        v.track = selection.track() + 1;
+        v.root = selected.midiScale.rootNote % 12;
+        v.arp = selection.project().ribbon.arp;
+        v.arpRoot = selection.project().ribbon.arpRoot;
+        for (auto& a : v.arp)
+            a = model::touch::sanitize(a);
+        v.noteTrack = domain::midifx::takesMidiFx(selected.type);
+        v.fx.clear();
+        for (int i = 0; v.noteTrack && i < mfx::kSlots; ++i)
+        {
+            const auto& slot = selected.midiFx[static_cast<std::size_t>(i)];
+            const auto* def = mfx::def(slot.type);
+            if (! def)
+                continue;
+            for (int k = 0; k < def->count; ++k)
+            {
+                if (! mfx::assignable(def->type, k) || ! mfx::shown(def->type, k, slot.values))
+                    continue;
+                const auto group = "FX " + std::to_string(i + 1) + " · " + std::string(def->name);
+                v.fx.push_back({mfx::keyOf({i, def->type, k}), group,
+                                std::string(def->values[static_cast<std::size_t>(k)].name),
+                                i * 10000 + slot.type * 100 + k});
+            }
+        }
+        if (ctx_.stripGeneration != ctx_.bus->generation())
+            ctx_.stripRecent.clear();
+        v.recent = ctx_.stripRecent;
         for (int s = 0; s <= model::kAftertouchMappings; ++s)
             for (int k = 0; k < model::kRibbonItems; ++k)
             {
@@ -264,11 +324,53 @@ public:
                 const auto& item =
                     ctx_.bus->project().ribbon.mappings(s)[static_cast<std::size_t>(k)];
                 place.target = item.target;
+                place.bottom = static_cast<float>(std::clamp(item.bottom, 0., 1.));
+                place.top = static_cast<float>(std::clamp(item.top, 0., 1.));
+                place.curve = std::clamp(item.curve, 0, 3);
+                place.smoothMs = std::clamp(item.smoothMs, 0, 150);
+                place.disabled = item.disabled;
+                place.available = true;
+                place.status = {};
                 place.path.clear();
                 if (const auto* p = item.target.empty() ? nullptr : params::find(item.target))
                 {
                     const auto t = stripTarget(*p, selected, names);
                     place.path.assign(t.group).append(" › ").append(t.label);
+                    place.available = s == model::kAftertouchMappings ||
+                                      p->key.starts_with("midi.") == (selected.type == model::TrackType::Midi ||
+                                                                      selected.type == model::TrackType::As1);
+                    if (! place.available)
+                        place.status = "TRACK TYPE";
+                    else if ((t.group.starts_with("MIDI CC") || t.key.starts_with("midi.cc")) &&
+                             ! domain::motionRecordable(selection.project(), selection.scene(), selection.track(),
+                                                        p->key))
+                    {
+                        place.status = "CC INACTIVE";
+                        place.available = false;
+                    }
+                }
+                else if (auto fx = mfx::target(item.target))
+                {
+                    const auto& d = *mfx::def(fx.type);
+                    place.path = "FX " + std::to_string(fx.slot + 1) + " · " + std::string(d.name) + " › " +
+                                 std::string(d.values[static_cast<std::size_t>(fx.knob)].name);
+                    place.available =
+                        std::any_of(v.fx.begin(), v.fx.end(), [&](const auto& x) { return x.key == item.target; }) &&
+                        ! selected.midiFx[static_cast<std::size_t>(fx.slot)].bypass &&
+                        ! scene.patterns[static_cast<std::size_t>(selection.pattern())]
+                              .midiFxOff[static_cast<std::size_t>(selection.track())];
+                    if (! place.available)
+                        place.status =
+                            ! v.noteTrack ? "TRACK TYPE"
+                            : selected.midiFx[static_cast<std::size_t>(fx.slot)].type != static_cast<int>(fx.type)
+                                ? "MISSING FX"
+                                : "FX OFF";
+                }
+                else if (! item.target.empty())
+                {
+                    place.status = "MISSING";
+                    place.path = "UNAVAILABLE › " + item.target;
+                    place.available = false;
                 }
             }
         v.targets.clear();
@@ -279,6 +381,51 @@ public:
         v.contact = ctx_.strip != nullptr && ctx_.strip->contact;
         v.position = ctx_.strip != nullptr ? ctx_.strip->position : 0;
         const auto* state = ctx_.state();
+        v.mode = state ? state->stripMode : 0;
+        v.hold = state && state->stripHold;
+        v.notes = 0;
+        v.step = -1;
+        v.marks = {};
+        v.chord = {};
+        v.trackNotes = 0;
+        v.trackChord = {};
+        v.armed = false;
+        v.effective = v.contact ? v.position : -1;
+        v.play = -1;
+        if (ctx_.engine)
+        {
+            const auto feed = ctx_.engine->feed();
+            v.armed = feed.stripArmed && feed.stripTrack == selection.track() && feed.scene == selection.scene() &&
+                      feed.stripBank == v.mode - 2 && v.mode >= 2 && v.mode <= 3;
+            v.taken = feed.stripTaken;
+            v.effective = feed.stripPosition;
+            if (v.armed)
+            {
+                v.step = feed.stripStep;
+                v.marks = feed.stripMarks;
+                v.chord = feed.stripChord;
+                v.notes = feed.stripNotes;
+            }
+            v.live = feed.stripValues;
+            v.targeted = (feed.ribbonTargets & (1u << selection.track())) != 0;
+            v.play = feed.position[static_cast<std::size_t>(selection.track())];
+        }
+        if (v.noteTrack)
+        {
+            // An inactive bank has no live keys. Match the track MIDI output's pitch limits,
+            // disabled intervals, duplicate suppression and single-note AS-1 profile.
+            const auto& notes = selected.midi.notes;
+            const int root = std::clamp(static_cast<int>(notes[0]), 0, 119);
+            v.trackChord[0] = root;
+            v.trackNotes = 1;
+            for (std::size_t k = 1; ! selected.usesAs1() && k < notes.size(); ++k)
+            {
+                const int key = root + std::clamp(static_cast<int>(notes[k]), -127, 127);
+                const auto end = v.trackChord.begin() + v.trackNotes;
+                if (key >= 0 && key <= 127 && std::find(v.trackChord.begin(), end, key) == end)
+                    v.trackChord[static_cast<std::size_t>(v.trackNotes++)] = key;
+            }
+        }
         v.scratchMode = state != nullptr && state->stripScratch;
         v.scrubDirect = ctx_.settings != nullptr && ctx_.settings->get("ribbon.scratchLaw", 0) >= 0.5f;
         return &v;
@@ -298,6 +445,34 @@ public:
             return removeLocation(c.a) && refresh();
         if (c.id == "midi.resetChannels")
             return sys::resetMidiChannels(*ctx_.bus, c.a != 0);
+        if (c.id == "ribbon.mode" && ctx_.stripMode && c.a >= 0 && c.a <= 4)
+        {
+            ctx_.stripMode(c.a);
+            return true;
+        }
+        if (c.id == "ribbon.response")
+            return c.a >= 0 &&
+                   sys::setRibbonResponse(*ctx_.bus, c.a / model::kRibbonItems, c.a % model::kRibbonItems, c.b, c.c);
+        if (c.a >= 0 && c.a < model::kRibbonUserSets)
+        {
+            if (c.id == "ribbon.root")
+                return sys::setTouchRoot(*ctx_.bus, c.a, c.b);
+            if (c.id == "ribbon.arp" && c.b >= 0 && c.b < model::touch::Count)
+            {
+                auto arp = ctx_.bus->project().ribbon.arp[static_cast<std::size_t>(c.a)];
+                arp[static_cast<std::size_t>(c.b)] = c.c;
+                return sys::setTouchArp(*ctx_.bus, c.a, arp, c.b);
+            }
+            if (c.id == "ribbon.preset" && c.b >= 0 && c.b < 4)
+                return sys::setTouchArp(*ctx_.bus, c.a, model::touch::preset(c.b));
+            if (c.id == "ribbon.assignFx")
+            {
+                for (const auto& fx : stripView()->fx)
+                    if (fx.code == c.c)
+                        return sys::assignRibbonItem(*ctx_.bus, c.a, c.b, fx.key);
+                return false;
+            }
+        }
         if (c.id == "ribbon.selectPlace")
         {
             set_ = std::clamp(c.a, 0, model::kAftertouchMappings);
@@ -487,6 +662,7 @@ void registerSystemArea(UiRouter& router, AppContext& context)
 {
     auto area = std::make_shared<SystemArea>(context);
     router.addView(utility::kUtilityView, [area] { return static_cast<const void*>(area->utilityView()); });
+    router.addView(touchstrip::kArmedArpView, [area] { return static_cast<const void*>(area->armedArp()); });
     router.addView(touchstrip::kTouchStripView, [area] { return static_cast<const void*>(area->stripView()); });
     router.addView(gui::popups::kInputSourcesView, [area] { return static_cast<const void*>(area->inputsView()); });
     router.addFrame([area](double nowMs) { area->frame(nowMs); });

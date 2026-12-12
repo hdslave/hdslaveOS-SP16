@@ -139,6 +139,7 @@ public:
     void observeQueued(int scene, int pattern) noexcept;
 
     // ---- touch strip, MAIN VOLUME ----
+    void setStripMode(int mode) noexcept;
     void nextStripMode() noexcept;
     void toggleScratchMode() noexcept;
     void toggleStripHold() noexcept;

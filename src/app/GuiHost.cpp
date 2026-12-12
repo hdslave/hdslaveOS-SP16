@@ -1,4 +1,5 @@
 #include "app/GuiHost.h"
+#include "params/Params.h"
 
 #include "app/EngineHost.h"
 #include "app/PluginHost.h"
@@ -150,8 +151,20 @@ GuiHost::GuiHost(edit::CommandBus& bus, EngineHost* engine, std::string atlasDir
             return static_cast<bool>(allowed);
         });
     surface_ = std::make_unique<SurfaceHost>(*shell_, bus, engine, context_.settings, context_.platform, context_.document);
+    context_.stripMode = [this](int mode)
+    {
+        auto& performer = surface_->performer();
+        performer.setStripMode(mode);
+        auto& ui = shell_->state();
+        ui.stripMode = performer.stripMode();
+        ui.stripHold = performer.stripHold();
+        ui.stripScratch = performer.stripScratch();
+    };
     surface_->exitToBootmenu = context_.exitToBootmenu;
-    context_.motionGesture = [this](std::string_view key, base::Scope scope, double value) {
+    context_.motionGesture = [this](std::string_view key, base::Scope scope, double value)
+    {
+        if (const auto* p = params::find(key); p && p->has(params::kStripTarget))
+            context_.rememberStrip(std::string(key));
         surface_->motionGesture(key, scope, value);
     };
     values_.motionGesture = context_.motionGesture;

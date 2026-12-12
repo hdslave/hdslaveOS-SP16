@@ -34,7 +34,7 @@ TEST_CASE("UtilitySync: ribbon user sets and the engine-side preferences")
     sys::setRibbonRange(bus, 1, 0, false, 0.25);
     const auto before = sync.posts();
     step();
-    CHECK(sync.posts() - before == 3);
+    CHECK(sync.posts() - before == 1); // target and both ends in one bank install
     CHECK(ribbon.item(1, 0).target == params::find("playback.pitch")->id);
     CHECK(ribbon.item(1, 0).bottom01 == 0.25f);
     CHECK(ribbon.item(1, 0).top01 == 0.75f);
@@ -134,4 +134,84 @@ TEST_CASE("UtilitySync: AT ATTACK and the AT RELEASE times reach the engine's pr
     bus.undo(); // the place's
     step();
     CHECK(follow.placeReleaseMs(4) == -1.0f);
+}
+
+TEST_CASE("UtilitySync: XY FX takes over a latched arp until a fresh touch", "[ribbon]")
+{
+    using engine::bridge::ControlId;
+    app::EngineHost engine(2, 0, 44100);
+    auto& audio = engine.engine();
+    auto& bridge = engine.bridge();
+    engine::mod::RibbonBank bank;
+    bank.arp = model::touch::preset(0);
+    audio.ribbon().setBank(0, bank);
+    audio.ribbon().setMode(model::ribbon::Mode::User1);
+    const int strip = static_cast<int>(engine::fxbank::XyField::Strip);
+    REQUIRE(bridge.control(ControlId::RibbonHold, 0, true));
+    REQUIRE(bridge.control(ControlId::RibbonStrip, 90, true));
+    REQUIRE(bridge.control(ControlId::Xy, 1, false, strip));
+    REQUIRE(bridge.control(ControlId::RibbonStrip, 80, false));
+    REQUIRE(bridge.control(ControlId::Xy, 0, false, strip));
+    audio.processBlock();
+    CHECK(audio.ribbon().effectivePosition() == -1);
+    REQUIRE(bridge.control(ControlId::RibbonMode, 0));
+    REQUIRE(bridge.control(ControlId::RibbonStrip, 72, true));
+    audio.processBlock();
+    CHECK(audio.ribbon().effectivePosition() == 72);
+}
+
+TEST_CASE("UtilitySync: a scale change and undo preserve the latched gesture", "[ribbon]")
+{
+    namespace a = model::touch;
+    using engine::bridge::ControlId;
+    app::EngineHost host(2, 0, 44100);
+    app::SettingsValues settings;
+    edit::CommandBus bus;
+    settings.attachProject(&bus);
+    app::UtilitySync sync(host.bridge(), settings, &bus);
+    auto& audio = host.engine();
+    audio.router().setTrackParam(0, 0, engine::notes::TrackField::Type, static_cast<float>(model::TrackType::Midi));
+    auto arp = a::preset(0);
+    REQUIRE(domain::system::setTouchArp(bus, 0, arp));
+    sync.frame();
+    REQUIRE(host.bridge().control(ControlId::RibbonMode, 2));
+    audio.processBlock();
+    REQUIRE(host.bridge().control(ControlId::RibbonHold, 0, true));
+    REQUIRE(host.bridge().control(ControlId::RibbonStrip, 87, true));
+    REQUIRE(host.bridge().control(ControlId::RibbonStrip, 87, false));
+    audio.processBlock();
+    const auto& ribbon = audio.ribbon();
+    REQUIRE(ribbon.effectivePosition() == 87);
+    const auto gesture = ribbon.gesture();
+    for (int id : {a::Japanese, a::MinorPenta, a::HarmonicMinor})
+    {
+        arp[a::Scale] = id;
+        REQUIRE(domain::system::setTouchArp(bus, 0, arp, a::Scale));
+        const auto before = sync.posts();
+        sync.frame();
+        CHECK(sync.posts() == before + 1);
+        audio.processBlock();
+        CHECK(ribbon.arp()[a::Scale] == id);
+        CHECK(ribbon.gesture() == gesture);
+        CHECK(ribbon.effectivePosition() == 87);
+    }
+    bus.undo();
+    sync.frame();
+    audio.processBlock();
+    CHECK(ribbon.arp()[a::Scale] == a::Minor);
+    for (int choice : {3, 12, 5})
+    {
+        REQUIRE(domain::system::setTouchRoot(bus, 0, choice));
+        sync.frame();
+        audio.processBlock();
+        CHECK(ribbon.arpRoot() == choice);
+        CHECK(ribbon.gesture() == gesture);
+        CHECK(ribbon.effectivePosition() == 87);
+    }
+    bus.undo();
+    sync.frame();
+    audio.processBlock();
+    CHECK(ribbon.arpRoot() == 0);
+    CHECK(ribbon.gesture() == gesture);
+    CHECK(ribbon.effectivePosition() == 87);
 }

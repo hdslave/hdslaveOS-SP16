@@ -4,6 +4,7 @@
 // (domain/MidiFxFreeze). Every command works on the UI's selection: the current scene, pattern and selected track.
 #include "app/views/track/TrackShared.h"
 
+#include "app/UiRouter.h"
 #include "domain/MidiFxEdits.h"
 #include "domain/MidiFxFreeze.h"
 #include "edit/Command.h"
@@ -11,6 +12,7 @@
 #include "gui/screens/midifx/MidiFxView.h"
 #include "model/Project.h"
 #include "params/MidiFx.h"
+#include "params/MidiFxTarget.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -180,7 +182,12 @@ void registerMidiFx(UiRouter& r, Shared& sh)
     });
     r.addCommand("midiFx.setValue", [part](const gui::UiCommand& c) {
         auto& s = part->sh;
-        return part->run(mfx::setValue(s.project(), s.scene(), s.track(), c.a, c.b, c.c));
+        if (! part->run(mfx::setValue(s.project(), s.scene(), s.track(), c.a, c.b, c.c)))
+            return false;
+        const auto type = static_cast<fxp::Type>(part->track().midiFx[static_cast<std::size_t>(c.a)].type);
+        if (fxp::assignable(type, c.b))
+            s.ctx.rememberStrip(fxp::keyOf({c.a, type, c.b}));
+        return true;
     });
     r.addCommand("midiFx.toggleBypass", [part](const gui::UiCommand& c) {
         auto& s = part->sh;

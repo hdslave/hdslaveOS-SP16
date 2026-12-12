@@ -3,6 +3,7 @@
 #include "app/SettingsValues.h"
 #include "edit/CommandBus.h"
 #include "engine/bridge/EngineBridge.h"
+#include "engine/mod/Ribbon.h"
 #include "model/AftertouchLaw.h"
 #include "model/RibbonLaw.h"
 #include "params/Params.h"
@@ -19,11 +20,21 @@ UtilitySync::Config UtilitySync::wanted() const
     if (bus_ != nullptr)
     {
         const auto& r = bus_->project().ribbon;
+        c.arp = r.arp;
+        c.arpRoot = r.arpRoot;
         for (int s = 0; s <= model::kAftertouchMappings; ++s)
             for (int k = 0; k < model::kRibbonItems; ++k)
             {
                 const auto& item = r.mappings(s)[static_cast<std::size_t>(k)];
                 auto& p = c.user[static_cast<std::size_t>(s)][static_cast<std::size_t>(k)];
+                if (s != model::kAftertouchMappings)
+                {
+                    if (item.disabled)
+                        continue;
+                    p.fx = params::midifx::target(item.target);
+                    p.curve = item.curve;
+                    p.smoothMs = item.smoothMs;
+                }
                 const auto* spec = item.target.empty() ? nullptr : params::find(item.target);
                 p.target = spec != nullptr && (s == model::kAftertouchMappings ? params::isAftertouchTarget(*spec)
                                                                               : spec->has(params::kStripTarget))
@@ -57,7 +68,31 @@ void UtilitySync::frame()
         ok = bridge_.control(id, value, flag, a, b) && ok;
         ++posts_;
     };
-    for (int s = 0; s <= model::kAftertouchMappings; ++s)
+    // One install per bank. A gesture can never start on half of a preset or an old range.
+    for (std::size_t i = 0; i < c.arp.size(); ++i)
+    {
+        if (! all && c.arp[i] == old.arp[i] && c.arpRoot[i] == old.arpRoot[i] && c.user[i] == old.user[i])
+            continue;
+        auto bank = std::make_unique<engine::mod::RibbonBank>();
+        bank->arp = c.arp[i];
+        bank->arpRoot = c.arpRoot[i];
+        for (std::size_t k = 0; k < bank->items.size(); ++k)
+        {
+            const auto& p = c.user[i][k];
+            auto& item = bank->items[k];
+            if (p.target >= 0)
+                item.target = static_cast<params::ParamId>(p.target);
+            item.bottom01 = p.bottom;
+            item.top01 = p.top;
+            item.fx = p.fx;
+            item.curve = p.curve;
+            item.smoothMs = p.smoothMs;
+        }
+        ok = bridge_.install(engine::bridge::InstallKind::RibbonBank, static_cast<int>(i), 0, std::move(bank)) && ok;
+        ++posts_;
+    }
+    {
+        constexpr int s = model::kAftertouchMappings;
         for (int k = 0; k < model::kRibbonItems; ++k)
         {
             const auto& p = c.user[static_cast<std::size_t>(s)][static_cast<std::size_t>(k)];
@@ -69,6 +104,7 @@ void UtilitySync::frame()
             if (all || p.top != o.top)
                 post(ControlId::RibbonItemRange, p.top, true, s, k);
         }
+    }
     if (all || c.applyTo != old.applyTo)
         post(ControlId::RibbonApplyTo, static_cast<float>(c.applyTo));
     if (all || c.repeatZones != old.repeatZones)

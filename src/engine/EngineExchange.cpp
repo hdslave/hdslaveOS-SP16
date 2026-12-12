@@ -38,6 +38,12 @@ void Engine::exchangeStageTracks(int s, int a, int b) noexcept
     stretch_.exchangeSampleTempo(s, a, b);
     if (! live)
         return;
+    if (touchArp_.enabled() && (touchArp_.track() == a || touchArp_.track() == b))
+    {
+        ribbon_.cancelPerformance();
+        touchArp_.interrupt();
+        touchPlugin_.track = static_cast<std::uint8_t>(exchangedTrack(touchPlugin_.track, a, b));
+    }
     for (int i = 0; i < mfxNumNotes_; ++i) // the chains' PLUGIN notes still due an Off
     {
         auto& n = mfxNotes_[static_cast<std::size_t>(i)];

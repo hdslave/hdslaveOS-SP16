@@ -141,7 +141,7 @@ public:
     // this block's queued events and per-track marks follow their tracks.
     void exchangeTracks(int scene, int a, int b, bool live) noexcept;
     void trackSilent(int track) noexcept; // the track's sound ended (sample end, choke): its TOGGLE latch clears
-    void process() noexcept;              // sort by frame, apply the rules, drive the sinks
+    void process(class TouchArp* arp = nullptr) noexcept; // sort by frame, apply the rules, drive the sinks
     // Before process: drops the pending events `take(e)` claims (the strip's REPEAT quantising pad presses); the
     // others keep their order. Returns how many were taken.
     template <class Take>

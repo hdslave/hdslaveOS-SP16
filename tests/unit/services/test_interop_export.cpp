@@ -1915,3 +1915,29 @@ TEST_CASE("export: editing a trigger keeps another word's exact raw value", "[se
     CHECK(hit.slots[22] == record.slots[22]);
     CHECK(hit.slots[5] == record.slots[5]);
 }
+
+TEST_CASE("Touch strip: project sidecar restores native banks without leaking FX addresses", "[ribbon][sp16x]")
+{
+    auto source = model::newProject();
+    source->ribbon.arp[0] = model::touch::preset(2);
+    source->ribbon.arpRoot = {3, 12};
+    auto& row = source->ribbon.user[0][0];
+    row.target = "strip.mfx.0.5.1";
+    row.bottom = .5;
+    row.curve = 1;
+    row.smoothMs = 70;
+    auto& muted = source->ribbon.user[1][0];
+    muted.target = "playback.pitch";
+    muted.disabled = true;
+    const auto stock = exportOf(*source, nullptr);
+    auto imported = importOf(stock.tree);
+    CHECK(imported->ribbon.user[0][0].target.empty());
+    CHECK(imported->ribbon.user[1][0].target.empty());
+    CHECK(imported->ribbon.arp[0] == model::touch::defaults);
+    const auto extra = makeProjectSidecar(*source, stock.tree);
+    REQUIRE(extra);
+    REQUIRE(restoreProjectSidecar(extra.value(), stock.tree, *imported));
+    CHECK(imported->ribbon.user == source->ribbon.user);
+    CHECK(imported->ribbon.arp == source->ribbon.arp);
+    CHECK(imported->ribbon.arpRoot == source->ribbon.arpRoot);
+}

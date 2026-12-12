@@ -7,6 +7,7 @@
 #include "edit/Commands.h"
 #include "model/AftertouchLaw.h"
 #include "model/Project.h"
+#include "params/MidiFxTarget.h"
 #include "params/Params.h"
 
 #include <algorithm>
@@ -103,6 +104,48 @@ public:
 private:
     MidiTarget t_;
     int value_;
+};
+
+// A turn edits just one number. Group adjacent ticks on the same bank, row and control into one undo.
+constexpr std::string_view kStripTurnLabel = "STRIP CONTROL";
+constexpr int kRootField = -1;
+class StripTurn final : public Command
+{
+public:
+    StripTurn(int bank, int place, int field, int value) noexcept
+        : Command(CommandKind::Other), bank_(bank), place_(place), field_(field), value_(value)
+    {
+    }
+    std::string_view label() const override { return kStripTurnLabel; }
+    void apply(model::Project& p) override { at(p) = value_; }
+    std::unique_ptr<Command> inverse(const model::Project& p) const override
+    {
+        return std::make_unique<StripTurn>(bank_, place_, field_, at(p));
+    }
+    bool absorbs(const Command& next) const override
+    {
+        if (! labelled(next, kStripTurnLabel, kStripTurnLabel))
+            return false;
+        const auto& other = static_cast<const StripTurn&>(next);
+        return bank_ == other.bank_ && place_ == other.place_ && field_ == other.field_;
+    }
+    void collectChanges(edit::ChangeSet& c) const override { c.add(ribbonChange()); }
+    std::size_t sizeBytes() const override { return sizeof(*this); }
+
+private:
+    int bank_, place_, field_, value_;
+    template <class Project> auto& fieldValue(Project& p) const
+    {
+        const auto i = static_cast<std::size_t>(bank_);
+        if (place_ < 0 && field_ == kRootField)
+            return p.ribbon.arpRoot[i];
+        if (place_ < 0)
+            return p.ribbon.arp[i][static_cast<std::size_t>(field_)];
+        auto& r = p.ribbon.user[i][static_cast<std::size_t>(place_)];
+        return field_ == 2 ? r.curve : r.smoothMs;
+    }
+    int& at(model::Project& p) const { return fieldValue(p); }
+    int at(const model::Project& p) const { return fieldValue(p); }
 };
 
 // BOTTOM / TOP VALUE of a ribbon place (coalescing on the same place and end).
@@ -269,6 +312,71 @@ bool setRibbonRange(edit::CommandBus& bus, int set, int place, bool top, double 
     return true;
 }
 
+bool setTouchRoot(edit::CommandBus& bus, int set, int choice)
+{
+    if (set < 0 || set >= model::kRibbonUserSets || choice < 0 || choice > 12 ||
+        bus.project().ribbon.arpRoot[static_cast<std::size_t>(set)] == choice)
+        return false;
+    bus.execute(std::make_unique<StripTurn>(set, -1, kRootField, choice));
+    return true;
+}
+
+bool setTouchArp(edit::CommandBus& bus, int set, model::touch::Arp arp, int field)
+{
+    if (set < 0 || set >= model::kRibbonUserSets)
+        return false;
+    arp = model::touch::sanitize(arp);
+    const auto i = static_cast<std::size_t>(set);
+    if (bus.project().ribbon.arp[i] == arp)
+        return false;
+    if (field >= model::touch::Pitch && field < model::touch::Count)
+    {
+        bus.execute(std::make_unique<StripTurn>(set, -1, field, arp[static_cast<std::size_t>(field)]));
+        return true;
+    }
+    auto next = std::make_unique<model::RibbonSettings>(bus.project().ribbon);
+    next->arp[i] = arp;
+    bus.execute(edit::makeExchange("TOUCH ARP", ribbonValue(), std::move(next)));
+    return true;
+}
+
+bool setRibbonResponse(edit::CommandBus& bus, int set, int place, int column, int value)
+{
+    if (! validPlace(set, place) || set == model::kAftertouchMappings)
+        return false;
+    const auto& before = bus.project().ribbon.mappings(set)[static_cast<std::size_t>(place)];
+    if (before.target.empty())
+        return false;
+    if (column == 2 || column == 3)
+    {
+        const int next = std::clamp(value, 0, column == 2 ? 3 : 150);
+        if (next == (column == 2 ? before.curve : before.smoothMs))
+            return false;
+        bus.execute(std::make_unique<StripTurn>(set, place, column, next));
+        return true;
+    }
+    auto next = std::make_unique<model::RibbonSettings>(bus.project().ribbon);
+    auto& item = next->mappings(set)[static_cast<std::size_t>(place)];
+    switch (column)
+    {
+
+    case 4:
+        if ((item.bottom > item.top) == (value != 0) || item.bottom == item.top)
+            return false;
+        std::swap(item.bottom, item.top);
+        break;
+    case 5:
+        if (item.disabled == (value == 0))
+            return false;
+        item.disabled = value == 0;
+        break;
+    default:
+        return false;
+    }
+    bus.execute(edit::makeExchange("STRIP RESPONSE", ribbonValue(), std::move(next)));
+    return true;
+}
+
 bool assignRibbonItem(edit::CommandBus& bus, int set, int place, const std::string& target)
 {
     if (target.empty())
@@ -291,6 +399,16 @@ bool assignRibbonItem(edit::CommandBus& bus, int set, int place, const std::stri
     const int release = item.release; // an AFTERTOUCH SETTING place keeps its own RELEASE for its new target
     item = model::RibbonItem {};
     item.target = target;
+    namespace fx = params::midifx;
+    if (const auto x = fx::target(target))
+    {
+        if (x.type == fx::Type::Arp && x.knob == fx::arp::Rate)
+            item.bottom = .5; // 1/8 to 1/32
+        if (x.type == fx::Type::Arp && x.knob == fx::arp::Gate)
+            item.top = 85. / 190.; // 10 to 95%
+        if (x.type == fx::Type::Echo && x.knob == fx::echo::Feedback)
+            item.top = .75;
+    }
     if (set == model::kAftertouchMappings)
         item.release = release;
     bus.execute(edit::makeExchange("ASSIGN", ribbonValue(), std::move(next)));

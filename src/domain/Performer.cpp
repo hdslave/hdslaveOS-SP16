@@ -62,24 +62,25 @@ Performer::~Performer() = default;
 
 // ---- touch strip, MAIN VOLUME -------------------------------------------------------------------------------------
 
-void Performer::nextStripMode() noexcept
+void Performer::setStripMode(int mode) noexcept
 {
-    stripMode_ = static_cast<int>(model::ribbon::nextMode(static_cast<model::ribbon::Mode>(stripMode_))); // RIB-001
-    stripHold_ = false; // RIB-005: a MODE change cancels HOLD (the engine's ribbon does the same)
+    if (mode < 0 || mode > static_cast<int>(model::ribbon::Mode::Scratch) || mode == stripMode_)
+        return;
+    stripMode_ = mode;
+    stripHold_ = false;
     stripLatched_ = -1;
     if (bridge_ != nullptr)
         bridge_->control(ControlId::RibbonMode, static_cast<float>(stripMode_));
 }
 
+void Performer::nextStripMode() noexcept
+{
+    setStripMode(static_cast<int>(model::ribbon::nextMode(static_cast<model::ribbon::Mode>(stripMode_))));
+}
+
 void Performer::toggleScratchMode() noexcept
 {
-    stripMode_ = static_cast<int>(
-        stripMode_ == static_cast<int>(model::ribbon::Mode::Scratch) ? model::ribbon::Mode::Pitch
-                                                                      : model::ribbon::Mode::Scratch);
-    stripHold_ = false;
-    stripLatched_ = -1;
-    if (bridge_ != nullptr)
-        bridge_->control(ControlId::RibbonMode, static_cast<float>(stripMode_));
+    setStripMode(static_cast<int>(stripScratch() ? model::ribbon::Mode::Pitch : model::ribbon::Mode::Scratch));
 }
 
 void Performer::toggleStripHold() noexcept

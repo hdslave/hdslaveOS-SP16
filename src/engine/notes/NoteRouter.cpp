@@ -1,4 +1,5 @@
 #include "engine/notes/NoteRouter.h"
+#include "engine/notes/TouchArp.h"
 
 #include "engine/ExchangeBits.h"
 #include "engine/mix/Mixer.h"
@@ -512,7 +513,7 @@ bool NoteRouter::muted(int t) const noexcept
     return mixer_ != nullptr && (((mixer_->audibleMask() >> t) & 1u) == 0 || mixer_->stepsMuted(t));
 }
 
-void NoteRouter::process() noexcept
+void NoteRouter::process(TouchArp* arp) noexcept
 {
     // Stable counting sort by frame into applied_ (≤ 64 events × 64 frames: O(n + 64), no compares).
     if (numEvents_ > 1)
@@ -541,6 +542,15 @@ void NoteRouter::process() noexcept
         const int t = e.track & (kTracks - 1); // push() refused larger tracks
         const TrackSettings& ts = settings_[scene_][t];
         const bool step = e.source == NoteSource::Sequencer || e.source == NoteSource::Retrigger;
+        if (arp && arp->capture(e))
+        {
+            e.stripKey = true;
+            if (liveHits_ && e.kind == NoteKind::On)
+                liveHits_->onLiveHit(e, e.source == NoteSource::Midi || pads_.mode == PadMode::Scale);
+            if (liveHits_ && e.kind == NoteKind::Off)
+                liveHits_->onLiveRelease(e);
+            continue;
+        }
         // MUTE MODE = STOP STEPS (Mixer::stepsMuted): a muted track's sequencer step does nothing — a lock-only event
         // without locks, so no stage (voice, choke, LFO, MIDI out, ducker) sees a hit; live notes still play.
         if (e.source == NoteSource::Sequencer && isHit(e.kind) && mixer_ != nullptr && mixer_->stepsMuted(t))

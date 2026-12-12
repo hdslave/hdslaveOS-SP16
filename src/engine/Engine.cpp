@@ -71,6 +71,8 @@ void Engine::prepare(const EngineConfig& config) // rt-ok: message thread (alloc
     matrix_.prepare();
     lfos_.prepare(fs);
     modSink_.attach(&sources_, &mixer_);
+    touchArp_ = {};
+    touchPlugin_ = {};
     ribbon_.prepare(fs);
     pressure_.prepare(fs);
     fx_.build(::fx::EffectRegistry::builtin(), {}, config.fxInstances);
@@ -574,6 +576,17 @@ void Engine::publishFeed() noexcept
     for (int t = 0; t < kTracks; ++t)
         feedAcc_.xfadeGain[static_cast<std::size_t>(t)] = xfader_.gain(t);
     feedAcc_.ribbonTargets = ribbon_.targetTracks();
+    feedAcc_.stripArmed = touchArp_.enabled();
+    feedAcc_.stripTaken = xfader_.stripEnabled() || xyFx_.stripEnabled();
+    feedAcc_.stripNotes = touchArp_.size();
+    feedAcc_.stripChord = touchArp_.chord();
+    feedAcc_.stripStep = touchArp_.playhead();
+    feedAcc_.stripTrack = touchArp_.track();
+    feedAcc_.stripBank = ribbon_.userBank();
+    feedAcc_.stripMarks = feedAcc_.stripStep < 0 ? params::display::TouchArpMarks{} : touchArp_.marks();
+    feedAcc_.stripPosition = ribbon_.effectivePosition();
+    for (int i = 0; i < model::kRibbonItems; ++i)
+        feedAcc_.stripValues[static_cast<std::size_t>(i)] = ribbon_.mapped(i);
     feedAcc_.scratchStripLeds =
         ribbon_.scratchActive() && ! xfader_.stripEnabled() && ! xyFx_.stripEnabled() ? ribbon_.ledMask() : 0;
     feedAcc_.pendingScene = switcher_.state().pendingScene;
@@ -803,11 +816,13 @@ std::uint16_t Engine::stepProducers() noexcept
                             : nullptr;
     if (scaleSample != nullptr)
         scaleSample->beginScalePadHits(router_.settings(tm.scene, pads.selected).padSemitones);
-    router_.process();
+    beginTouchArp();
+    router_.process(touchArp_.enabled() ? &touchArp_ : nullptr);
     mixer_.flushRelease(); // a switch's LATCH release, when no lock application came after its frame
+    ribbon_.observe(router_.blockEvents(), pads);
+    ribbon_.advanceUser();
     stepMidiFx();
     perf_.afterRouter(router_);
-    ribbon_.observe(router_.blockEvents(), pads);
     return scaleSample != nullptr ? scaleSample->endScalePadHits() : 0;
 }
 

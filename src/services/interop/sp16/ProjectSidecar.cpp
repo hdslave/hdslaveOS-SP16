@@ -384,6 +384,9 @@ Result<Bytes> makeProjectSidecar(const model::Project& project, const Node& stoc
     }
     else
     {
+        extras->ribbon.user = project.ribbon.user;
+        extras->ribbon.arp = project.ribbon.arp;
+        extras->ribbon.arpRoot = project.ribbon.arpRoot;
         extras->settings.masterKey = project.settings.masterKey;
         extras->settings.sendIntoMaster = project.settings.sendIntoMaster;
         extras->midi.output.programPerPattern = project.midi.output.programPerPattern;
@@ -418,6 +421,7 @@ Result<Bytes> makeProjectSidecar(const model::Project& project, const Node& stoc
     value.set("stockEnvelopeTiming", cbor::Value(stockTiming));
     value.set("polymeter", cbor::Value(true));
     value.set("follow", cbor::Value(true));
+    value.set("stripBanks", cbor::Value(! oneScene));
     value.set("midiFx", cbor::Value(true));
     value.set("grainWave", cbor::Value(true));
     value.set("plateReverb", cbor::Value(true));
@@ -538,6 +542,12 @@ Result<StockProjectLayout> restoreSettings(std::span<const std::byte> bytes, con
         project.settings.sendIntoMaster = true;
     project.midi.output.programPerPattern = extras->midi.output.programPerPattern;
     // Sidecars written before the port do not override newly readable Tristan fields.
+    if (flag("stripBanks"))
+    {
+        project.ribbon.user = extras->ribbon.user;
+        project.ribbon.arp = extras->ribbon.arp;
+        project.ribbon.arpRoot = extras->ribbon.arpRoot;
+    }
     const Parts parts {flag("envelopeAndPressure"), flag("midiMixer"), flag("midiFx"), flag("grainWave")};
     if (parts.envelopeAndPressure)
     {

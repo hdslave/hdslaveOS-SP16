@@ -39,19 +39,20 @@
 #include "engine/fx/FxPlugin.h"
 #include "engine/fx/FxSlotBank.h"
 #include "engine/fx/XyFx.h"
-#include "engine/mix/Xfader.h"
 #include "engine/midi_rt/MidiStage.h"
 #include "engine/mix/Mixer.h"
 #include "engine/mix/OutputRouterStage.h"
 #include "engine/mix/PeakHold.h"
-#include "engine/mix/TrackSlot.h"
 #include "engine/mix/TrackLive.h"
+#include "engine/mix/TrackSlot.h"
+#include "engine/mix/Xfader.h"
 #include "engine/mod/LfoStage.h"
 #include "engine/mod/ModMatrix.h"
 #include "engine/mod/MotionPlayer.h"
 #include "engine/mod/PressureFollow.h"
 #include "engine/mod/Ribbon.h"
 #include "engine/notes/NoteRouter.h"
+#include "engine/notes/TouchArp.h"
 #include "engine/notes/mfx/MidiFxStage.h"
 #include "engine/parallel/ForkJoin.h"
 #include "engine/scene/SceneImage.h"
@@ -188,6 +189,13 @@ struct UiFeed
     fxbank::FxInsertLive fxInserts {};
     // Every track's VOLUME, PAN, SEND and PITCH as heard (the docks' and the MIXER strips' live marks; TrackLive).
     mix::TrackLive trackLive {};
+    std::array<int, 16> stripChord{};
+    params::display::TouchArpMarks stripMarks{};
+    int stripTrack = -1, stripBank = -1;
+    std::array<float, model::kRibbonItems> stripValues{};
+    int stripNotes = 0, stripStep = -1, stripPosition = -1;
+    bool stripArmed = false;
+    bool stripTaken = false;
     std::uint16_t ribbonTargets = 0;        // bit t = the strip's PITCH / USER act on track t (MOTION RECORD records it)
     std::uint8_t scratchStripLeds = 0;      // the audible SCRATCH touch or HOLD position, after ownership changes
 };
@@ -247,6 +255,7 @@ public:
     mod::ModMatrix& matrix() noexcept { return matrix_; }
     mod::LfoStage& lfos() noexcept { return lfos_; }
     mod::MotionPlayer& motion() noexcept { return motion_; }
+    const notes::TouchArp& touchArp() const noexcept { return touchArp_; }
     mod::Ribbon& ribbon() noexcept { return ribbon_; }
     mod::PressureFollow& pressureFollow() noexcept { return pressure_; } // AT ATTACK / AT RELEASE
     const mod::PressureFollow& pressureFollow() const noexcept { return pressure_; }
@@ -442,6 +451,10 @@ private:
     mod::TrackModSink modSink_;
     mod::MotionPlayer motion_;
     mod::Ribbon ribbon_;
+    notes::TouchArp touchArp_;
+    notes::mfx::Ev touchPlugin_{};
+    void beginTouchArp() noexcept;
+    void renderTouchArp() noexcept;
     mod::PressureFollow pressure_;
     fxbank::FxSlotBank fx_;
     fxbank::XyFx xyFx_; // XY FX (freesp16)

@@ -11,6 +11,7 @@
 #include "gui/screens/Screens.h"
 #include "gui/screens/TrackInfo.h"
 #include "gui/screens/miditrack/SynthPresetView.h"
+#include "gui/screens/touchstrip/TouchStripView.h"
 #include "gui/widgets/Button.h"
 
 #include <algorithm>
@@ -84,6 +85,17 @@ TrackTileModel TrackGrid::model(int t, const UiContext& ctx) const noexcept
         m.colourBadge = kNumbers[static_cast<std::size_t>((m.colour - 1) & (kTracks - 1))];
     }
     return m;
+}
+
+std::string_view TrackGrid::stripTab() const
+{
+    namespace a = params::display::touch;
+    if (! host_ || variant_ != TrackTileModel::Variant::Home || host_->state().stripMode < 2 ||
+        host_->state().stripMode > 3)
+        return {};
+    if (const auto* arp = host_->viewAs<a::Arp>(touchstrip::kArmedArpView))
+        return (*arp)[a::Source] ? "TRACK {track} · ARP KEYS" : "TRACK {track} · ARP";
+    return {};
 }
 
 // Selection and an encoder turn can arrive before the next draw. Resolve the selected track at input time too.

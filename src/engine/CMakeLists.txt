@@ -43,6 +43,7 @@ app_module(engine
         mod/PressureFollow.cpp
         mix/TrackLive.cpp
         notes/NoteRouter.cpp
+        notes/TouchArp.cpp
         notes/mfx/Kernels.cpp
         notes/mfx/MidiFxStage.cpp
         parallel/ForkJoin.cpp

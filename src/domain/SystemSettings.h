@@ -5,6 +5,7 @@
 // gui/screens/utility/SettingsColumns.h (projectSetting / setProjectSetting); the rest of the UTILITY keys are machine
 // preferences (app::SettingsValues).
 #pragma once
+#include "model/TouchArp.h"
 
 #include <optional>
 #include <string>
@@ -54,6 +55,9 @@ double ribbonRange(const model::Project& p, int set, int place, bool top) noexce
 bool setRibbonRange(edit::CommandBus& bus, int set, int place, bool top, double value);
 // Puts `target` (a catalogue key) on `place`; a place past the list's end appends; a new target starts at the full
 // range. An empty target deletes. True when changed.
+bool setTouchArp(edit::CommandBus&, int set, model::touch::Arp, int field = -1);
+bool setTouchRoot(edit::CommandBus&, int set, int choice);
+bool setRibbonResponse(edit::CommandBus&, int set, int place, int column, int value);
 bool assignRibbonItem(edit::CommandBus& bus, int set, int place, const std::string& target);
 // Removes the item; the later ones move up. True when there was one.
 bool deleteRibbonItem(edit::CommandBus& bus, int set, int place);

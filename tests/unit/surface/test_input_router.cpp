@@ -136,6 +136,48 @@ struct Rig
 };
 } // namespace
 
+TEST_CASE("surface: holding strip MODE opens the editor and preserves the current gesture", "[ribbon]")
+{
+    Rig r;
+    r.tap(Control::StripMode);
+    r.tap(Control::StripMode);
+    r.tap(Control::StripHold);
+    r.ev(Kind::Touch, Control::Strip, 83);
+    r.ev(Kind::Release, Control::Strip, 83);
+    r.press(Control::StripMode);
+    r.router.frame(r.now += 499);
+    CHECK(r.shell.opened.empty());
+    r.router.frame(r.now += 1);
+    CHECK(r.shell.opened == std::vector<Destination>{Destination::TouchStrip});
+    r.router.frame(r.now += 500);
+    r.release(Control::StripMode);
+    runBlocks(*r.engine, 1);
+    CHECK(r.shell.opened.size() == 1);
+    CHECK(r.engine->ribbon().effectivePosition() == 83);
+    CHECK(r.perf.stripHold());
+    CHECK(r.engine->ribbon().hold());
+    CHECK(r.engine->ribbon().mode() == engine::mod::RibbonMode::User1);
+}
+
+TEST_CASE("surface: strip MODE tap and hold work between frames and leave SHIFT + HOLD for GENERATE", "[ribbon]")
+{
+    Rig r;
+    r.press(Control::StripMode);
+    r.now += 499;
+    r.release(Control::StripMode);
+    CHECK(r.perf.stripMode() == 1);
+    r.press(Control::StripMode);
+    r.now += 501;
+    r.release(Control::StripMode);
+    CHECK(r.perf.stripMode() == 1);
+    CHECK(r.shell.showing(Destination::TouchStrip));
+    r.press(Control::Shift);
+    r.tap(Control::StripHold);
+    r.release(Control::Shift);
+    CHECK(r.shell.showing(Destination::Generate));
+    CHECK_FALSE(r.perf.stripHold());
+}
+
 TEST_CASE("surface: SHIFT + strip MODE selects SCRATCH and plain MODE returns to PITCH", "[scratch]")
 {
     Rig r;

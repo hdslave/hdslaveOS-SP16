@@ -371,6 +371,9 @@ bool EngineBridge::apply(Engine& e, const EngineMsg& m) noexcept
                     ignored_.fetch_add(1, std::memory_order_relaxed);
                     return true;
                 }
+                if (e.ribbon().arpArmed() && (c.kind == TransportCmd::Stop || c.kind == TransportCmd::Pause ||
+                                              c.kind == TransportCmd::HardStop || c.kind == TransportCmd::Locate))
+                    e.ribbon().cancelPerformance();
                 e.transport().command(c);
                 return true;
             },
@@ -420,6 +423,13 @@ bool EngineBridge::applyInstall(Engine& e, const InstallMsg& m) noexcept
             retired_.retire(m.object, m.destroy, block_.load(std::memory_order_relaxed)); // copied: done with it
             return true;
         }
+        case InstallKind::RibbonBank:
+            if (! retired_.canRetire())
+                return false;
+            if (m.object != nullptr)
+                e.ribbon().setBank(s, *static_cast<const mod::RibbonBank*>(m.object));
+            retired_.retire(m.object, m.destroy, block_.load(std::memory_order_relaxed));
+            return true;
         case InstallKind::FxSettings:
         {
             if (! retired_.canRetire())
@@ -700,6 +710,8 @@ void EngineBridge::applyControl(Engine& e, const ControlMsg& m) noexcept
         case ControlId::RibbonRepeatZones: e.ribbon().setRepeatZones(model::ribbon::repeatZonesOf(v)); break;
         case ControlId::RibbonRepeatPriority: e.ribbon().setRepeatPriority(model::ribbon::repeatPriorityOf(v)); break;
         case ControlId::RibbonStrip:
+            if (! m.flag && (e.xfader().stripEnabled() || e.xyFx().stripEnabled()))
+                e.ribbon().onStrip(v, false); // a lift also clears a blocked gesture
             if (e.xfader().stripEnabled()) // XFADER plays the strip instead of the ribbon (freesp16)
                 e.xfader().onStrip(v, m.flag);
             else if (e.xyFx().stripEnabled()) // XY FX plays the strip instead of the ribbon (freesp16)
@@ -751,6 +763,8 @@ void EngineBridge::applyControl(Engine& e, const ControlMsg& m) noexcept
         case ControlId::MidiBankProgram: e.midi().requestBankProgram(); break;
         case ControlId::MidiProgramScope: e.midi().setProgramPerPattern(m.flag); break;
         case ControlId::MidiProjectPrograms:
+            if (m.flag && e.ribbon().arpArmed())
+                e.ribbon().cancelPerformance();
             if (m.flag)
                 e.midi().beginProjectPrograms();
             else
@@ -796,7 +810,9 @@ void EngineBridge::applyControl(Engine& e, const ControlMsg& m) noexcept
     // Its next release may go to another owner. A scratch should restart only on a new touch.
     if ((m.id == ControlId::Xy || m.id == ControlId::Xfade) && (e.xyFx().stripEnabled() || e.xfader().stripEnabled()))
     {
-        if (e.ribbon().mode() == mod::RibbonMode::Scratch && e.ribbon().scratchActive())
+        if (e.ribbon().arpArmed())
+            e.ribbon().cancelPerformance();
+        else if (e.ribbon().mode() == mod::RibbonMode::Scratch && e.ribbon().scratchActive())
             e.ribbon().cancelScratchTouch();
         else if (e.ribbon().contact())
             e.ribbon().onStrip(0, false);
