@@ -227,11 +227,17 @@ TEST_CASE_METHOD(GenerateArea, "GENERATE exposes only the selected modules and k
     gui::ScreenRegistry screens;
     gui::BodyRegistry bodies;
     gui::screens::registerAll(screens, bodies);
+    int previews = 0;
     gui::Shell shell({.screens = &screens,
                       .bodies = &bodies,
                       .values = &values,
                       .commands = [&](const gui::UiCommand& c) { return router.command(c); },
-                      .views = [&](std::string_view key) { return router.view(key); }});
+                      .views = [&](std::string_view key)
+                      {
+                          if (key == "generate")
+                              ++previews;
+                          return router.view(key);
+                      }});
     ctx.host = &shell;
     gui::DrawList dl;
     double now = 1000;
@@ -278,6 +284,39 @@ TEST_CASE_METHOD(GenerateArea, "GENERATE exposes only the selected modules and k
     CHECK_FALSE(bound(4));
     CHECK_FALSE(bound(5));
     CHECK_FALSE(bound(6));
+
+    SECTION("Knobs see the latest controls between frames without rebuilding the rhythm")
+    {
+        previews = 0;
+        frame();
+        CHECK(previews == 1);
+        previews = 0;
+        gen.cell = 7; // fixed rhythm, even before the next frame
+        shell.dispatch({Kind::Turn, Control::Knob1, 1}, now += 1);
+        CHECK(gen.hits == 4);
+        gen.cell = 0;
+        for (int i = 0; i < 8; ++i)
+            shell.dispatch({Kind::Turn, Control::Knob1, 1}, now += 1);
+        CHECK(gen.hits == 12);
+        CHECK(previews == 0);
+        frame();
+        CHECK(previews == 1);
+        CHECK(preview().output.count() == 12);
+    }
+
+    SECTION("BAR uses the current pattern length before the next surface update")
+    {
+        pat.length = 32;
+        tap(65, 590);
+        REQUIRE(shell.state().bars.shown() == 1);
+        tap(145, 590);
+        CHECK(pat.cells[0][16].trig == model::Trig::Full);
+        CHECK(pat.cells[0][0].trig == model::Trig::Full);
+        tap(65, 590);
+        CHECK(shell.state().bars.shown() == 0);
+        REQUIRE(bus.undo());
+        pat.length = original->length;
+    }
 
     SECTION("Plain controls and hidden knobs")
     {

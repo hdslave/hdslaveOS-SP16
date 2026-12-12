@@ -234,9 +234,15 @@ public:
         else
             buildAddCards(dl, ctx);
         buildStepStrip(dl, ctx, v, trackInk, liveInk);
+        drawnBar_ = shownBar();
+        drawnPlaying_ = host_ != nullptr && host_->state().playing;
     }
 
-    bool dirty(double) const override { return host_ != nullptr && host_->state().playing; }
+    bool dirty(double) const override
+    {
+        // A hardware BAR change can arrive without a touch. Draw once more on STOP to clear the playhead.
+        return host_ != nullptr && (host_->state().playing || drawnPlaying_ || shownBar() != drawnBar_);
+    }
 
     bool handle(const hal::ControlEvent& e, UiContext&) override
     {
@@ -274,10 +280,8 @@ public:
         static constexpr auto random = generateStrip(true, false, true);
         static constexpr auto motion = generateStrip(false, true);
         static constexpr auto both = generateStrip(true, true);
-        const auto v = currentView();
+        const auto v = currentControls();
         const auto open = panels(v);
-        // Use the same view for both fixed readouts. Rebuilding the preview per knob
-        // would repeat the full pattern and clock calculation.
         fixedHits_ = v.fixedRhythm() ? v.liveHits : -1;
         fixedLength_ = v.effectiveLength;
         if (open.woggle)
@@ -310,7 +314,7 @@ public:
     }
 
 private:
-    Panels panels(const GenerateView& v) const
+    Panels panels(const GenerateControls& v) const
     {
         const int scope = host_ != nullptr ? host_->state().trackScope() : 0;
         if (scope_ != scope || project_ != v.projectGeneration)
@@ -322,7 +326,7 @@ private:
         return {open_.zularic || v.hasZularic(), open_.woggle || v.hasWoggle()};
     }
 
-    void togglePanel(int which, const GenerateView& v)
+    void togglePanel(int which, const GenerateControls& v)
     {
         const auto open = panels(v);
         const bool z = which == Zularic;
@@ -332,6 +336,14 @@ private:
             return;
         (z ? open_.zularic : open_.woggle) = ! shown;
         focus_ = which;
+    }
+
+    GenerateControls currentControls() const
+    {
+        if (host_ != nullptr)
+            if (const auto* v = host_->viewAs<GenerateControls>("generate.controls"))
+                return *v;
+        return currentView(); // standalone hosts may only provide the full view
     }
 
     GenerateView currentView() const
@@ -397,7 +409,7 @@ private:
 
     void activateFocus()
     {
-        const auto v = currentView();
+        const auto v = currentControls();
         switch (focus_)
         {
         case Active:
@@ -588,7 +600,7 @@ private:
             panelButton(dl, ctx, Zularic, open.zularic, v.hasZularic());
         else
             dl.text(kWheelPanel.right() - 18, CapMid{kHeaderMid}, Align::Right, TextStyleId::Label, p.text2,
-                    "Tap ring to rotate");
+                    "Tap or drag to rotate");
         draw::hline(dl, kWheelPanel.x + 12, kWheelPanel.right() - 12, 272, p.border);
 
         // Subtle crosshairs & concentric orbits
@@ -601,10 +613,20 @@ private:
         dl.fill({kWheelCx - 2, kWheelCy - kWheelOuterR - 14, 4, 8}, p.accent, 1);
 
         const int n = std::clamp(v.wheelSteps, 1, GenerateView::kMaxWheelSteps);
-        const auto posOf = [n](int idx, float radius, float& outX, float& outY) noexcept {
-            const float a = -kHalfPi + kTwoPi * static_cast<float>(idx) / static_cast<float>(n);
-            outX = kWheelCx + std::cos(a) * radius;
-            outY = kWheelCy + std::sin(a) * radius;
+        // The polygon, playhead and both rings use the same directions until the wheel size changes.
+        if (wheelSize_ != n)
+        {
+            wheelSize_ = n;
+            for (int i = 0; i < n; ++i)
+            {
+                const float a = -kHalfPi + kTwoPi * static_cast<float>(i) / static_cast<float>(n);
+                directions_[static_cast<std::size_t>(i)] = {std::cos(a), std::sin(a)};
+            }
+        }
+        const auto posOf = [this](int idx, float radius, float& outX, float& outY) noexcept {
+            const auto& dir = directions_[static_cast<std::size_t>(idx)];
+            outX = kWheelCx + dir.x * radius;
+            outY = kWheelCy + dir.y * radius;
         };
 
         // Euclidean polygon connecting active hits of the current part (or routed output in GATE)
@@ -1038,14 +1060,39 @@ private:
         }
     }
 
+    void rotateWheel(float x, float y, int current)
+    {
+        const float dx = x - kWheelCx, dy = y - kWheelCy;
+        const float dist = std::sqrt(dx * dx + dy * dy);
+        if (dist <= kWheelHubR + 4.0f || dist > kWheelOuterR + 18.0f)
+            return;
+        float angle = std::atan2(dy, dx) + kHalfPi;
+        if (angle < 0.0f)
+            angle += kTwoPi;
+        const int step = static_cast<int>(std::lround(angle / kTwoPi * static_cast<float>(dragSteps_))) % dragSteps_;
+        if (step != current)
+            setParam("seq.gen.rotate", static_cast<float>(step));
+    }
+
     bool touchAt(const hal::ControlEvent& e)
     {
         const float x = touch::x(e), y = touch::y(e);
-        if (e.value == touch::kUp)
+        if (e.value == touch::kDrag && dragSteps_ != 0)
         {
-            pressed_ = -1;
+            const auto v = currentControls();
+            if (dragScope_ != host_->state().patternTrackScope() || dragProject_ != v.projectGeneration)
+                dragSteps_ = 0;
+            else
+                rotateWheel(x, y, v.rotate);
             return true;
         }
+        if (e.value == touch::kUp || e.value == touch::kDown)
+        {
+            dragSteps_ = 0;
+            pressed_ = -1;
+        }
+        if (e.value == touch::kUp)
+            return true;
         if (e.value != touch::kDown)
             return false;
 
@@ -1054,7 +1101,7 @@ private:
         {
             pressed_ = Active;
             focus_ = Active;
-            setParam("seq.gen.on", currentView().enabled ? 0.0f : 1.0f);
+            setParam("seq.gen.on", currentControls().enabled ? 0.0f : 1.0f);
             return true;
         }
         if (const int seg = segmentAt(kRouteSeg, 3, x, y); seg >= 0)
@@ -1065,7 +1112,7 @@ private:
         }
         if (contains(kWriteBtn, x, y))
         {
-            if (! currentView().enabled)
+            if (! currentControls().enabled)
                 return true;
             pressed_ = Write;
             focus_ = Write;
@@ -1080,7 +1127,7 @@ private:
             return true;
         }
 
-        const auto v = currentView();
+        const auto v = currentControls();
         const auto open = panels(v);
         if (! open.zularic && ! open.woggle)
         {
@@ -1140,7 +1187,7 @@ private:
             return true;
         }
 
-        // Euclidean Wheel: tap center hub toggles ACTIVE; tap perimeter rotates pattern
+        // Only a touch that starts on the ring owns rotation. Keep its scale for the whole gesture.
         const float dx = x - kWheelCx, dy = y - kWheelCy;
         const float dist = std::sqrt(dx * dx + dy * dy);
         if (dist <= kWheelHubR + 4.0f)
@@ -1150,12 +1197,12 @@ private:
         }
         if (dist <= kWheelOuterR + 18.0f && contains(kWheelPanel, x, y))
         {
-            const int n = std::clamp(v.wheelSteps, 1, GenerateView::kMaxWheelSteps);
-            float angle = std::atan2(dy, dx) + kHalfPi;
-            if (angle < 0.0f)
-                angle += kTwoPi;
-            const int step = static_cast<int>(std::lround(angle / kTwoPi * static_cast<float>(n))) % n;
-            setParam("seq.gen.rotate", static_cast<float>(std::clamp(step, 0, 31)));
+            const int steps = v.effectiveLength > GenerateView::kMaxWheelSteps ? currentView().wheelSteps
+                                                                             : v.effectiveLength;
+            dragSteps_ = std::clamp(steps, 1, GenerateView::kMaxWheelSteps);
+            dragScope_ = host_->state().patternTrackScope();
+            dragProject_ = v.projectGeneration;
+            rotateWheel(x, y, v.rotate);
             return true;
         }
 
@@ -1180,6 +1227,7 @@ private:
         {
             pressed_ = kPressedBar;
             const int bars = base::barCount(v.patternLength);
+            host_->state().bars.setCount(bars);
             if (bars > 1)
                 host_->state().bars.select((shownBar() + 1) % bars);
             return true;
@@ -1200,6 +1248,17 @@ private:
     }
 
     ScreenHost* host_;
+    struct Direction
+    {
+        float x, y;
+    };
+    mutable std::array<Direction, GenerateView::kMaxWheelSteps> directions_{};
+    mutable int wheelSize_ = 0;
+    mutable int drawnBar_ = 0;
+    mutable bool drawnPlaying_ = false;
+    int dragSteps_ = 0;
+    std::uint16_t dragScope_ = 0;
+    std::uint64_t dragProject_ = 0;
     mutable Panels open_;
     mutable int scope_ = -1;
     mutable std::uint64_t project_ = 0;

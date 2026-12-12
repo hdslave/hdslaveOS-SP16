@@ -352,6 +352,39 @@ TEST_CASE("surface in the app: SEQUENCE takes the step keys; HOME's step keys en
     CHECK(r.bus.project().scenes[0].patterns[0].cells[0][2].trig == model::Trig::Full);
 }
 
+TEST_CASE("surface in the app: GENERATE and STEP accept consecutive panel edits between draws", "[generative]")
+{
+    Rig r;
+    r.frame();
+    r.shiftTap(Control::StripHold);
+    REQUIRE(r.screen() == "track.generate");
+    const auto& scene = r.bus.project().scenes[0];
+    const auto& gen = scene.tracks[0].seq.gen;
+    r.touch(100, 176); // GEN ON
+    REQUIRE(gen.enabled);
+    r.touch(840, 300); // add Zularic, then turn PART without a redraw
+    r.ev(Kind::Turn, Control::Knob4, 1);
+    CHECK(gen.part == model::GenPart::Echo);
+    r.touch(1170, 234); // add Woggle
+    r.ev(Kind::Turn, Control::Knob5, 1);
+    CHECK(gen.woggle > 0);
+    r.tap(Control::Step3);
+    const auto& pat = scene.patterns[0];
+    REQUIRE(pat.cells[0][2].trig == model::Trig::Full);
+    r.touch(1068, 176); // STEP
+    REQUIRE(r.screen() == "track.sequence");
+    r.ev(Kind::Press, Control::Step3);
+    r.ev(Kind::Turn, Control::Knob2, 2);
+    r.ev(Kind::Release, Control::Step3, 0);
+    r.touch(1140, 330); // GENERATE
+    REQUIRE(r.screen() == "track.generate");
+    const auto* count = pat.lock(2, 0, model::LockSlot::RetriggerCount);
+    REQUIRE(count);
+    CHECK(count->value == 3);
+    CHECK(pat.cells[0][2].trig == model::Trig::Full);
+    CHECK(gen.part == model::GenPart::Echo);
+}
+
 TEST_CASE("surface in the app: eight-bar selection follows playback and shares step-lock targets with SEQUENCE")
 {
     Rig r;

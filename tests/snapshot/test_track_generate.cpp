@@ -180,6 +180,57 @@ TEST_CASE("GENERATE starts with three controls and reveals the selected modules"
     CHECK(shows("EUCLIDEAN"));
 }
 
+TEST_CASE("GENERATE wheel follows a drag started on its rim and stays on the original track", "[snapshot][generative]")
+{
+    snapshot::ShellFixture fx(false);
+    auto& sh = *fx.shell;
+    REQUIRE(sh.open("track.generate"));
+    fx.settle();
+    const auto scope = sh.state().trackScope();
+    const auto angle = [&] { return fx.values.get("seq.gen.rotate", scope); };
+    const auto move = [&](std::int16_t action, float x, float y)
+    { sh.dispatch(touchEvt(action, x, y), fx.now += 2); };
+    move(gui::touch::kDown, 308, 404);
+    REQUIRE(angle() == 4);
+    move(gui::touch::kDrag, 196, 516);
+    CHECK(angle() == 8);
+    move(gui::touch::kDrag, 196, 404); // crossing the hub cannot toggle or change the angle
+    CHECK(angle() == 8);
+    CHECK(fx.values.get("seq.gen.on", scope) == 0);
+    move(gui::touch::kDrag, 84, 404);
+    CHECK(angle() == 12);
+    move(gui::touch::kUp, 84, 404);
+    move(gui::touch::kDown, 196, 404);
+    move(gui::touch::kDrag, 196, 292);
+    move(gui::touch::kUp, 196, 292);
+    CHECK(angle() == 12);
+    CHECK(fx.values.get("seq.gen.on", scope) == 1);
+    move(gui::touch::kDown, 308, 404);
+    sh.selectTrack(2);
+    move(gui::touch::kDrag, 196, 516);
+    move(gui::touch::kUp, 196, 516);
+    CHECK(angle() == 4);
+    CHECK(fx.values.get("seq.gen.rotate", sh.state().trackScope()) == 0);
+}
+
+TEST_CASE("GENERATE refreshes the last playhead and hardware bar changes while stopped", "[snapshot][generative]")
+{
+    snapshot::ShellFixture fx(false);
+    auto& sh = *fx.shell;
+    REQUIRE(sh.open("track.generate"));
+    sh.state().bars.setCount(2);
+    sh.state().playing = true;
+    fx.settle();
+    sh.state().playing = false;
+    CHECK(sh.dirty(fx.now + 1000));
+    fx.settle();
+    REQUIRE_FALSE(sh.dirty(fx.now + 1000));
+    sh.state().bars.select(1);
+    CHECK(sh.dirty(fx.now + 1000));
+    fx.settle();
+    CHECK_FALSE(sh.dirty(fx.now + 1000));
+}
+
 TEST_CASE("GENERATE accepts touches at the enlarged edges and leaves gaps inactive", "[snapshot][generative]")
 {
     snapshot::ShellFixture fx(false);

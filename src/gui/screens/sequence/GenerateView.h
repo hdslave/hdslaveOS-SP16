@@ -12,11 +12,10 @@
 
 namespace gui::screens
 {
-struct GenerateView
+// "generate.controls" is also available during input dispatch, between draws. Reading it never
+// evaluates the rhythm, scans step locks or advances the Woggle scope.
+struct GenerateControls
 {
-    static constexpr int kMaxWheelSteps = 32;
-    static constexpr int kTraceSamples = 64;
-
     std::uint64_t projectGeneration = 0;
 
     // Settings
@@ -40,8 +39,22 @@ struct GenerateView
     bool hasWoggle() const noexcept { return woggle != 0 || burst != 0; }
     bool fixedRhythm() const noexcept { return cell != 0 && cellName != "RANDOM"; }
 
+    int liveHits = 4; // the fixed hit count for presets, modulated in the full preview
+    int patternLength = base::kStepsPerBar;
+    int loopStart = 0;
+    int loopLength = base::kStepsPerBar;
+    bool editable(int step) const noexcept
+    {
+        return step >= loopStart && step < loopStart + loopLength && step < patternLength;
+    }
+};
+
+struct GenerateView : GenerateControls
+{
+    static constexpr int kMaxWheelSteps = 32;
+    static constexpr int kTraceSamples = 64;
+
     // Live Wogglebug state at current transport clock
-    int liveHits = 4;
     int liveRotate = 0;
     int hitDelta = 0;
     int rotDelta = 0;
@@ -70,14 +83,7 @@ struct GenerateView
     std::array<std::uint8_t, kMaxWheelSteps> wheelBurst {};
 
     // Pattern-wide step-sequencer interaction (for the bottom 16-step bar strip)
-    int patternLength = base::kStepsPerBar;
-    int loopStart = 0;
-    int loopLength = base::kStepsPerBar;
     int playStep = 0; // 1..128 while playing, 0 stopped
-    bool editable(int step) const noexcept
-    {
-        return step >= loopStart && step < loopStart + loopLength && step < patternLength;
-    }
     base::StepMask stored {};
     base::StepMask added {}; // WRITE STEPS adds a note or promotes a PARAM step
     base::StepMask param {}; // stored lock-only triggers
