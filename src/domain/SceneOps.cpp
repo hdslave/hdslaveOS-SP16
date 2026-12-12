@@ -731,6 +731,7 @@ Column columnValues(const Pattern& p, int track)
     c.xfadeB = p.xfadeB[at(track)];
     c.loopStart = p.loops.start[at(track)];
     c.loopLength = p.loops.length[at(track)];
+    c.conditionLength = p.loops.conditionLength[at(track)];
     c.rate = p.loops.rate[at(track)];
     c.follow = p.trackFollow[at(track)];
     c.midiFxOff = p.midiFxOff[at(track)];
@@ -746,6 +747,7 @@ void putColumnValues(Pattern& p, int track, const Column& c)
     p.xfadeB[at(track)] = c.xfadeB;
     p.loops.start[at(track)] = c.loopStart;
     p.loops.length[at(track)] = c.loopLength;
+    p.loops.conditionLength[at(track)] = c.conditionLength;
     p.loops.rate[at(track)] = c.rate;
     p.trackFollow[at(track)] = c.follow;
     p.midiFxOff[at(track)] = c.midiFxOff;

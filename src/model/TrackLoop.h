@@ -87,6 +87,14 @@ constexpr bool ownGrid(int patternLength, Loop loop, TrackRate rate) noexcept
     return rate != TrackRate::Sixteenth || loop != whole;
 }
 
+// A length edit or a column pasted into a different pattern can invalidate a saved subdivision.
+// Count only complete passes. Resolve this when building the grid, outside the audio callback.
+constexpr int conditionPasses(int patternLength, int conditionLength) noexcept
+{
+    return conditionLength > 0 && patternLength > 0 && patternLength % conditionLength == 0
+               ? patternLength / conditionLength : 1;
+}
+
 // A track's grid in a segment that starts at `origin` (quarters): point k at origin + k × step plays loop step
 // start + k mod length; `points` = the points a segment of `period` quarters holds (0 = unbounded: FREE).
 struct Grid
@@ -95,6 +103,7 @@ struct Grid
     int start = 0, length = 16;
     double period = 0.0;   // quarters per segment, 0 = one segment for the whole run
     long long points = 0;  // grid points per segment, 0 = unbounded
+    int conditionPasses = 1; // source passes in a pattern expanded by FREEZE
     bool swings = true;    // straight rates swing their odd grid points; triplets play straight
 
     constexpr int stepOf(long long k) const noexcept

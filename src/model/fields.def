@@ -300,6 +300,7 @@ APP_FIELD(TrackLoops, length, 1, "")
 APP_FIELD(TrackLoops, start,  2, "")
 APP_FIELD(TrackLoops, rate,   3, "")
 APP_FIELD(TrackLoops, reset,  4, "")
+APP_FIELD(TrackLoops, conditionLength, 5, "")
 APP_MODEL_END(TrackLoops)
 
 APP_MODEL_STRUCT(PatternMidiProgram)

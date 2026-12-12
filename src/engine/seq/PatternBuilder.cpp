@@ -138,6 +138,7 @@ const PatternData* buildPattern(const model::Pattern& in, int maxSteps)
         namespace tl = model::trackloop;
         auto& g = d.grids[i];
         g = tl::gridOf(d.length, in.loops.start[i], in.loops.length[i], in.loops.rate[i], in.loops.reset);
+        g.conditionPasses = tl::conditionPasses(d.length, in.loops.conditionLength[i]);
         if (tl::ownGrid(d.length, {g.start, g.length}, in.loops.rate[i]))
             d.ownGridMask = static_cast<std::uint16_t>(d.ownGridMask | (1u << t));
     }

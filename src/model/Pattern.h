@@ -56,6 +56,9 @@ struct TrackLoops
     std::array<std::uint8_t, base::kTracks> start {};  // the loop's first step, 0-based
     std::array<TrackRate, base::kTracks> rate = kSixteenthRates;
     PhaseReset reset = PhaseReset::Free; // when the tracks with their own loop start it again
+    // FREEZE can pack several passes into one pattern. On other tracks, conditions still count the
+    // original passes, in steps of the master grid. Zero follows the current pattern length.
+    std::array<std::uint8_t, base::kTracks> conditionLength {};
     friend bool operator== (const TrackLoops&, const TrackLoops&) = default;
 };
 

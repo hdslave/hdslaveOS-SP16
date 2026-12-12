@@ -440,6 +440,7 @@ TEST_CASE("scenes: POLYMETER's track loop and RATE travel with the track's colum
     auto p = sample();
     auto& pat = p->scenes[0].patterns[0];
     pat.loops.length[2] = 12;
+    pat.loops.conditionLength[2] = 8;
     pat.loops.start[2] = 2;
     pat.loops.rate[2] = model::TrackRate::Eighth;
     pat.loops.reset = model::PhaseReset::Bar1;
@@ -450,6 +451,7 @@ TEST_CASE("scenes: POLYMETER's track loop and RATE travel with the track's colum
     REQUIRE(run(bus, clip.pasteTrack(bus.project(), 1, 9, true)));
     const auto& pasted = pattern(bus, 1, 0).loops;
     CHECK(pasted.length[9] == 12);
+    CHECK(pasted.conditionLength[9] == 8);
     CHECK(pasted.start[9] == 2);
     CHECK(pasted.rate[9] == model::TrackRate::Eighth);
     CHECK(pasted.reset == model::PhaseReset::Free); // RESET belongs to the pattern, not the track
@@ -458,6 +460,8 @@ TEST_CASE("scenes: POLYMETER's track loop and RATE travel with the track's colum
 
     REQUIRE(run(bus, exchangeTracks(bus.project(), 0, 2, 5)));
     CHECK(pattern(bus, 0, 0).loops.length[5] == 12);
+    CHECK(pattern(bus, 0, 0).loops.conditionLength[5] == 8);
+    CHECK(pattern(bus, 0, 0).loops.conditionLength[2] == 0);
     CHECK(pattern(bus, 0, 0).loops.length[2] == 0);
     CHECK(pattern(bus, 0, 0).loops.rate[5] == model::TrackRate::Eighth);
     REQUIRE(bus.undo());
@@ -465,6 +469,7 @@ TEST_CASE("scenes: POLYMETER's track loop and RATE travel with the track's colum
     REQUIRE(run(bus, resetTrack(bus.project(), 0, 2, true)));
     CHECK(pattern(bus, 0, 0).loops.length[2] == 0);
     CHECK(pattern(bus, 0, 0).loops.rate[2] == model::TrackRate::Sixteenth);
+    CHECK(pattern(bus, 0, 0).loops.conditionLength[2] == 0);
 }
 
 TEST_CASE("scenes: FOLLOW ACTIONS' fields, clamps, undo, and a track's rule with its column", "[follow]")

@@ -342,6 +342,21 @@ TEST_CASE_METHOD(GenerateArea, "GENERATE exposes only the selected modules and k
     CHECK(pat == *original);
 }
 
+TEST_CASE_METHOD(GenerateArea, "GENERATE previews the original condition passes after FREEZE expands the pattern",
+                 "[app][generative][condition]")
+{
+    pat.length = 32;
+    pat.loops.conditionLength[0] = 16;
+    scene.tracks[0].seq.condition = 4; // 2:2
+    gen.length = 16;
+    gen.hits = 1;
+    const auto& v = preview();
+    CHECK(v.output.count() == 1);
+    CHECK(v.output[16]);
+    pat.length = 24; // no longer a whole number of source passes
+    CHECK(preview().output.none());
+}
+
 TEST_CASE_METHOD(GenerateArea, "GENERATE applies conditions and probability before and after WRITE STEPS",
                  "[app][generative][condition]")
 {

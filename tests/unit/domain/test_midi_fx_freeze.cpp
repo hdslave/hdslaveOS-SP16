@@ -11,6 +11,7 @@
 #include "engine/seq/PatternData.h"
 #include "model/Project.h"
 #include "params/MidiFx.h"
+#include "unit/engine/SeqRig.h"
 
 #include <catch_amalgamated.hpp>
 
@@ -373,7 +374,7 @@ TEST_CASE("FREEZE TO PATTERN: the render rolled the track's PROBABILITY; the fro
           "[domain][midi-fx][freeze][probability]")
 {
     const int chance = GENERATE(100, 50);
-    const int condition = GENERATE(0, 2); // ALWAYS and !1ST (capture starts after warm-up)
+    const int condition = GENERATE(0, 2, 7); // ALWAYS, !1ST (capture starts after warm-up), 3:3
     CAPTURE(chance, condition);
     auto p = midiProject(16);
     p->scenes[0].tracks[0].seq.condition = condition;
@@ -389,17 +390,21 @@ TEST_CASE("FREEZE TO PATTERN: the render rolled the track's PROBABILITY; the fro
     bus.execute(std::move(f.command));
     const auto& target = bus.project().scenes[0].patterns[static_cast<std::size_t>(r.target)];
     REQUIRE(r.steps > 0);
+    if (condition == 7)
+        CHECK(r.passes == 3); // a random take also ends on a whole cycle
     int frozen = 0;
     for (int s = 0; s < target.length; ++s)
         if (target.cells[0][static_cast<std::size_t>(s)].trig == model::Trig::Full)
         {
             ++frozen;
+            if (condition == 7)
+                CHECK(s >= 32); // third pass
             CHECK(lockOf(target, s, model::LockSlot::Condition) == (condition != 0 ? 0.0 : -999.0));
             CHECK(lockOf(target, s, model::LockSlot::Probability) == (chance < 100 ? 100.0 : -999.0));
         }
     CHECK(frozen == r.steps);
     if (chance < 100)
-        CHECK(r.notes < 16 * r.passes); // the render did roll
+        CHECK(r.notes < 16 * (condition == 7 ? 1 : r.passes)); // the render did roll
 }
 
 TEST_CASE("FREEZE TO PATTERN: a frozen pattern of several passes keeps the source's passes; FOLLOW ACTIONS are off in "
@@ -684,4 +689,182 @@ TEST_CASE("FREEZE TO PATTERN: another track's MIDI FX SWING that a longer pass m
         CHECK(f.report.midiFxSwing == c.moved);
         CHECK_FALSE(f.report.swingParity); // the project's SWING is 0
     }
+}
+
+TEST_CASE("FREEZE TO PATTERN: two identical passes do not rule out a fourth-pass fill",
+          "[domain][midi-fx][freeze][condition]")
+{
+    const bool steady = GENERATE(false, true);
+    const bool trackDefault = GENERATE(false, true);
+    CAPTURE(steady, trackDefault);
+    auto p = midiProject(16);
+    auto& pat = p->scenes[0].patterns[0];
+    step(*p, 8);
+    if (trackDefault)
+        p->scenes[0].tracks[0].seq.condition = 11; // 4:4
+    else
+        pat.setLock({8, 0, model::LockSlot::Condition, 11.0});
+    if (steady)
+    {
+        step(*p, 0);
+        pat.setLock({0, 0, model::LockSlot::Condition, 0.0}); // ALWAYS
+    }
+    slot(*p, 0, fxp::Type::Pitch, {{fxp::pitch::Transpose, 2}});
+    const auto live = play(*p, 0, 63.95);
+    REQUIRE(live.size() == (steady ? 5u : 1u));
+    REQUIRE(std::abs(live.back().at / kSps - 56.0) < 0.01);
+
+    auto f = mfx::freezeToPattern(*p, 0, 0, 0);
+    INFO(f.why);
+    CAPTURE(f.report.passes, f.report.notes, f.report.repeats);
+    REQUIRE(f.command);
+    edit::CommandBus bus(std::move(p));
+    bus.execute(std::move(f.command));
+    const auto frozen = play(bus.project(), f.report.target, 63.95);
+    REQUIRE(frozen.size() == live.size());
+    CHECK(std::abs(frozen.back().at - live.back().at) <= kSps / 48.0);
+}
+
+TEST_CASE("FREEZE TO PATTERN: the warm-up must not rotate a three-pass cycle",
+          "[domain][midi-fx][freeze][condition]")
+{
+    auto p = midiProject(16);
+    slot(*p, 0, fxp::Type::Pitch, {{fxp::pitch::Transpose, 2}});
+    step(*p, 8);
+    p->scenes[0].patterns[0].setLock({8, 0, model::LockSlot::Condition, 7.0}); // 3:3
+    const auto live = play(*p, 0, 47.95);
+    REQUIRE(live.size() == 1);
+    REQUIRE(std::lround(live.front().at / kSps) == 40);
+
+    auto f = mfx::freezeToPattern(*p, 0, 0, 0);
+    INFO(f.why);
+    REQUIRE(f.command);
+    edit::CommandBus bus(std::move(p));
+    bus.execute(std::move(f.command));
+    const auto frozen = play(bus.project(), f.report.target, 47.95);
+    REQUIRE(frozen.size() == 1);
+    CHECK(std::lround(frozen.front().at / kSps) == std::lround(live.front().at / kSps));
+}
+
+TEST_CASE("FREEZE TO PATTERN: expanding to two passes keeps another track's conditional hits",
+          "[domain][midi-fx][freeze][condition]")
+{
+    auto p = midiProject(16);
+    auto& pat = p->scenes[0].patterns[0];
+    slot(*p, 0, fxp::Type::Pitch, {{fxp::pitch::Transpose, 2}});
+    step(*p, 0);
+    pat.setLock({0, 0, model::LockSlot::Condition, 4.0}); // 2:2
+    const bool own = GENERATE(false, true);
+    const int condition = GENERATE(1, 2, 4, 7); // 1ST, !1ST, 2:2, 3:3
+    CAPTURE(own, condition);
+    pat.cells[1][2].trig = model::Trig::Full;
+    if (own)
+    {
+        pat.loops.length[1] = 5;
+        pat.loops.rate[1] = model::TrackRate::EighthTriplet;
+        p->scenes[0].tracks[1].seq.condition = condition;
+    }
+    else
+        pat.setLock({2, 1, model::LockSlot::Condition, static_cast<double>(condition)});
+    auto f = mfx::freezeToPattern(*p, 0, 0, 0);
+    INFO(f.why);
+    REQUIRE(f.command);
+    REQUIRE(f.report.passes == 2);
+    edit::CommandBus bus(std::move(p));
+    bus.execute(std::move(f.command));
+    const auto positions = [&](int pattern) {
+        seqtest::Rig r;
+        const auto& scene = bus.project().scenes[0];
+        r.seq.setTrackCondition(0, 1, scene.tracks[1].seq.condition);
+        r.setPattern(0, 0, scene.patterns[static_cast<std::size_t>(pattern)]);
+        r.clock.play();
+        r.runUntilPpq(15.95);
+        std::vector<std::int64_t> frames;
+        for (const auto& hit : r.of(seqtest::NoteKind::On, 1))
+            frames.push_back(hit.frame);
+        return frames;
+    };
+    const auto original = positions(0);
+    REQUIRE_FALSE(original.empty());
+    if (! own && condition == 4)
+        CHECK(original == std::vector<std::int64_t>{seqtest::frameOf(4.5), seqtest::frameOf(12.5)});
+    CHECK(positions(f.report.target) == original);
+}
+
+TEST_CASE("FREEZE TO PATTERN: mixed cycles use six passes when they fit and leave the source alone otherwise",
+          "[domain][midi-fx][freeze][condition]")
+{
+    auto p = midiProject(16);
+    slot(*p, 0, fxp::Type::Pitch, {{fxp::pitch::Transpose, 2}});
+    step(*p, 0);
+    step(*p, 8);
+    p->scenes[0].tracks[0].seq.condition = 4; // 2:2
+    p->scenes[0].patterns[0].setLock({8, 0, model::LockSlot::Condition, 7.0}); // 3:3
+    edit::CommandBus bus(std::move(p));
+    const auto shortMode = mfx::freezeToPattern(bus.project(), 0, 0, 0, true, 64);
+    CHECK_FALSE(shortMode.command);
+    CHECK(shortMode.why == "CONDITION CYCLE EXCEEDS PATTERN LENGTH LIMIT");
+
+    auto f = mfx::freezeToPattern(bus.project(), 0, 0, 0);
+    INFO(f.why);
+    REQUIRE(f.command);
+    CHECK(f.report.passes == 6);
+    CHECK(f.report.length == 96);
+    CHECK(f.report.notes == 5);
+    bus.execute(std::move(f.command));
+    sameNotes(bus.project(), bus.project(), f.report.target, 0, 192);
+    REQUIRE(bus.undo());
+    CHECK(bus.project().scenes[0].patterns[0].length == 16);
+    CHECK(bus.project().scenes[0].patterns[1] == model::Pattern {});
+}
+
+TEST_CASE("FREEZE TO PATTERN: only reachable conditions can lengthen a take", "[domain][midi-fx][freeze][condition]")
+{
+    auto p = midiProject(32);
+    slot(*p, 0, fxp::Type::Pitch, {{fxp::pitch::Transpose, 2}});
+    auto& pat = p->scenes[0].patterns[0];
+    p->scenes[0].tracks[0].seq.condition = 37; // 8:8
+    step(*p, 0);
+    pat.setLock({0, 0, model::LockSlot::Condition, 0.0}); // ALWAYS overrides 8:8
+    step(*p, 4);
+    pat.setLock({4, 0, model::LockSlot::Probability, 0.0});
+    step(*p, 12);
+    pat.loops.length[0] = 8; // step 13 is outside the loop
+    auto f = mfx::freezeToPattern(*p, 0, 0, 0);
+    INFO(f.why);
+    REQUIRE(f.command);
+    CHECK(f.report.passes == 1);
+    CHECK(f.report.notes == 4);
+}
+
+TEST_CASE("FREEZE TO PATTERN: a second freeze keeps the original pass length on remaining tracks",
+          "[domain][midi-fx][freeze][condition]")
+{
+    auto p = midiProject(16);
+    slot(*p, 0, fxp::Type::Pitch, {{fxp::pitch::Transpose, 2}});
+    auto& scene = p->scenes[0];
+    auto& pat = scene.patterns[0];
+    step(*p, 0);
+    pat.setLock({0, 0, model::LockSlot::Condition, 4.0}); // 2:2
+    scene.tracks[1] = scene.tracks[0];
+    scene.tracks[1].seq.condition = 11; // 4:4
+    pat.cells[1][8].trig = model::Trig::Full;
+    pat.cells[2][1].trig = model::Trig::Full;
+    pat.setLock({1, 2, model::LockSlot::Condition, 1.0}); // 1ST
+    edit::CommandBus bus(std::move(p));
+    auto first = mfx::freezeToPattern(bus.project(), 0, 0, 0);
+    REQUIRE(first.command);
+    REQUIRE(first.report.length == 32);
+    bus.execute(std::move(first.command));
+    auto second = mfx::freezeToPattern(bus.project(), 0, first.report.target, 1, true);
+    INFO(second.why);
+    REQUIRE(second.command);
+    REQUIRE(second.report.length == 64);
+    bus.execute(std::move(second.command));
+    const auto& target = bus.project().scenes[0].patterns[static_cast<std::size_t>(first.report.target)];
+    CHECK(target.cells[1][56].trig == model::Trig::Full);
+    CHECK(target.loops.conditionLength[1] == 0);
+    CHECK(target.loops.conditionLength[2] == 16);
+    REQUIRE(bus.undo());
+    CHECK(bus.project().scenes[0].patterns[static_cast<std::size_t>(first.report.target)].loops.conditionLength[1] == 16);
 }

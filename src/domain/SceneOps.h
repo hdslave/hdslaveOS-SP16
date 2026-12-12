@@ -34,7 +34,7 @@ struct Column
     std::vector<model::StepLock> locks {}; // track = 0 (re-targeted on paste)
     bool mute = false, solo = false, xfadeB = false;
     // POLYMETER: the track's own loop and RATE (model::TrackLoops) travel with its column.
-    std::uint8_t loopStart = 0, loopLength = 0;
+    std::uint8_t loopStart = 0, loopLength = 0, conditionLength = 0;
     model::TrackRate rate = model::TrackRate::Sixteenth;
     model::FollowRule follow {}; // FOLLOW ACTIONS: the track's rule in the pattern
     bool midiFxOff = false; // the pattern's MIDI FX OFF for the track (FREEZE TO PATTERN)

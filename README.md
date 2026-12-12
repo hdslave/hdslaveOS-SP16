@@ -237,9 +237,11 @@ In the solo view, tracks **2** and **11** are soloed. Track **6** is muted, and 
   SELECT FX, BYPASS, PATTERN OFF and FREEZE TO PATTERN. Hold SHIFT for values past the sixth. PATTERN OFF plays the
   current pattern's steps dry. FREEZE TO PATTERN (MIDI and External Synth tracks) writes what the effects play into the next
   empty pattern as steps and locks, and queues it. UNDO in its report restores both. With no empty pattern, or with
-  SHIFT held, it asks before replacing the shown pattern. Live MIDI IN keys on a MIDI or External Synth track play through its
-  effects too. REC records the keys as you played them. Native projects and exported packages keep MIDI FX for
-  DriftOS. EMBER16's MIDI FX load with its projects.
+  SHIFT held, it asks before replacing the shown pattern. Freeze captures whole A:B cycles starting on pass one.
+  If the combined cycle exceeds the BAR MODE limit, Freeze leaves the pattern unchanged. Other tracks keep
+  counting their original passes. Live MIDI IN keys on a MIDI or External Synth track play through its effects too.
+  REC records the keys as you played them. Native projects and exported packages keep MIDI FX for DriftOS.
+  EMBER16's MIDI FX load with its projects.
 - **TIME STRETCH → TWO BAND** adapts tristantinus's EMBER16 master tempo algorithm for streaming playback.
   On HOME, turn TIME STRETCH past WAVE to use it on one sample track. Longer grains carry the bass, shorter grains
   carry the highs, and both line up at detected hits. Pitch stays independent of tempo over ±12 semitones.

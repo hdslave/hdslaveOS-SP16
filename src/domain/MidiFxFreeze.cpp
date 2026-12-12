@@ -13,6 +13,7 @@
 #include "engine/seq/FollowCore.h"
 #include "model/BarMode.h"
 #include "model/MusicTime.h"
+#include "model/StepCondition.h"
 #include "model/TrackLoop.h"
 #include "params/MidiFx.h"
 #include "params/Params.h"
@@ -23,6 +24,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <vector>
 
 namespace domain::midifx
@@ -34,8 +36,8 @@ namespace eb = engine::bridge;
 using engine::Engine;
 
 constexpr int kMaxSteps = base::kStepsPerPattern; // the longest frozen pattern
-constexpr double kWarmSteps = 256.0;              // the warm-up: 16 bars …
-constexpr double kWarmSeconds = 40.0;             // … at most this long
+constexpr double kWarmSteps = 256.0;              // warm-up target before alignment to whole cycles
+constexpr double kWarmSeconds = 40.0;
 constexpr int kSettleBlocks = 16;                 // as domain/Render: the project's messages are in before PLAY
 constexpr int kCollectBlocks = 8;
 constexpr double kTwinSamples = 2.0;   // a note's twin one period later
@@ -97,6 +99,42 @@ bool hasSteps(const model::Pattern& p, int track) noexcept
 bool emptyPattern(const model::Pattern& p) noexcept
 {
     return ! scenes::hasContent(p) && p.locks.empty();
+}
+
+// A track can already be part of a longer FREEZE. Its conditions count the original, shorter passes.
+// Only the effective conditions in the played loop matter. An ALWAYS lock overrides the track default.
+struct Conditions
+{
+    int length = 0; // steps per condition pass, zero for an unconditional track
+    int cycle = 1;  // complete pattern passes before all recurring conditions return to their initial phase
+};
+
+Conditions conditionsOf(const model::Pattern& pat, const model::Track& tr, int track, int length)
+{
+    namespace cond = model::condition;
+    namespace tl = model::trackloop;
+    const auto i = at(track);
+    const auto grid = tl::gridOf(length, pat.loops.start[i], pat.loops.length[i], pat.loops.rate[i], pat.loops.reset);
+    const int reachable = grid.points > 0 && grid.points < grid.length ? static_cast<int>(grid.points) : grid.length;
+    const int passes = tl::conditionPasses(length, pat.loops.conditionLength[i]);
+    const bool generated = tr.seq.gen.enabled && tr.seq.gen.route != model::GenRoute::Gate;
+    Conditions result;
+    for (int s = grid.start; s < grid.start + reachable; ++s)
+    {
+        if (pat.cells[i][at(s)].empty() && ! generated)
+            continue;
+        const auto* lock = pat.lock(s, track, model::LockSlot::Condition);
+        const int value = lock ? cond::fromLock(lock->value) : cond::checked(tr.seq.condition);
+        if (value == cond::kAlways)
+            continue;
+        result.length = length / passes;
+        const int period = cond::kPhases[at(value)].period;
+        const auto* chance = pat.lock(s, track, model::LockSlot::Probability);
+        // One pattern pass advances 'passes' positions. Divide out shared factors before combining cycles.
+        if (period > 0 && (chance ? chance->value >= 0.5 : tr.seq.probability > 0))
+            result.cycle = std::lcm(result.cycle, period / std::gcd(period, passes));
+    }
+    return result;
 }
 
 // Whether an own-grid track plays otherwise when its loop starts again with every pass of `length` steps (RESET
@@ -649,19 +687,30 @@ Freeze freezeToPattern(const model::Project& project, int scene, int pattern, in
     }
 
     const int length = std::clamp(src.length, 1, kMaxSteps);
-    // Keep the existing four-bar capture window for shorter patterns. A longer source takes one full pass.
+    // Identical early passes (even two silent ones) cannot establish a period before a later fill.
+    // Keep the usual four bars for a take, extending only to fit a whole condition cycle when needed.
+    const int cycle = conditionsOf(src, tr, track, length).cycle;
+    const int capacity = std::clamp(maxSteps, 1, kMaxSteps) / length;
+    if (cycle > capacity)
+    {
+        f.why = "CONDITION CYCLE EXCEEDS PATTERN LENGTH LIMIT";
+        return f;
+    }
     constexpr int kCaptureSteps = 4 * base::kStepsPerBar;
-    const int maxPasses = std::max(1, kCaptureSteps / length);
+    // A non-repeating take must end on a cycle boundary too, even with probability or random FX.
+    const int take = std::min(capacity, kCaptureSteps / length);
+    const int maxPasses = std::max(1, take / cycle) * cycle;
     const double bpm = tempoOf(p, scene);
     const double warmLimit = std::min(kWarmSteps, kWarmSeconds * bpm / 15.0);
-    const int warmPasses = std::max(1, static_cast<int>(std::ceil(warmLimit / length)));
-    const double warm = static_cast<double>(warmPasses) * length;
+    // Start the take at the same phase as PLAY. Keep at least one cycle for the chain's tails.
+    const int warmPasses = static_cast<int>(std::ceil(warmLimit / length));
+    const double warm = static_cast<double>(std::max(1, warmPasses / cycle) * cycle) * length;
     const auto heard = render(p, scene, pattern, track, warm, 2.0 * maxPasses * length + 1.0);
 
     // The period, and the window cut where no note is near.
     const double cut = quietCut(heard.notes, length, kQuietSamples / heard.sps);
     int passes = 0;
-    for (int k = 1; k <= maxPasses && passes == 0; ++k)
+    for (int k = cycle; k <= maxPasses && passes == 0; k += cycle)
         if (repeatsAfter(heard.notes, warm + cut, static_cast<double>(k) * length, kTwinSamples / heard.sps))
             passes = k;
     f.report.repeats = passes > 0;
@@ -698,6 +747,9 @@ Freeze freezeToPattern(const model::Project& project, int scene, int pattern, in
             std::erase_if(np->locks, [t, length, steps](const model::StepLock& l) {
                 return l.track == t && l.step >= length && l.step < steps;
             });
+            // Keep the source's pass boundaries, including on tracks whose own grid crosses them.
+            const auto other = conditionsOf(src, sc.tracks[at(t)], t, length);
+            np->loops.conditionLength[at(t)] = static_cast<std::uint8_t>(other.length);
             auto& start = np->loops.start[at(t)];
             auto& len = np->loops.length[at(t)];
             namespace tl = model::trackloop;
@@ -720,6 +772,7 @@ Freeze freezeToPattern(const model::Project& project, int scene, int pattern, in
     np->midiFxOff[at(track)] = true;
     // POLYMETER: the render played the track's own loop and RATE; the frozen steps sit on the pattern's 1/16 grid, so
     // the track plays them there.
+    np->loops.conditionLength[at(track)] = 0;
     np->loops.length[at(track)] = 0;
     np->loops.start[at(track)] = 0;
     np->loops.rate[at(track)] = model::TrackRate::Sixteenth;

@@ -89,7 +89,8 @@ bool Sequencer::conditionMet(const Where& w, int track, const notes::LockSet* lo
     // and a late last step belongs to the previous one, including at a split inside a block.
     const auto* pattern = installed(w.scene, w.pattern);
     const double length = std::max<int>(1, pattern->length) * kStepPpq;
-    const auto pass = w.pass + floorDiv((gridPpq - w.start + kEpsPpq) / length);
+    const int passes = pattern->grids[static_cast<std::size_t>(track)].conditionPasses;
+    const auto pass = w.pass * passes + floorDiv((gridPpq - w.start + kEpsPpq) * passes / length);
     return model::condition::plays(value, pass);
 }
 

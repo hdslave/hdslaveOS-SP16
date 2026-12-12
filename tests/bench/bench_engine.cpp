@@ -14,6 +14,7 @@
 //   sequencer_generate_main    16 RANDOM HALF tracks on the shared grid
 //   sequencer_generate_euclid  16 EUCLID HALF tracks on the shared grid
 //   sequencer_conditions       the same grids with different pass conditions on all tracks
+//   sequencer_frozen_passes    conditions counting the original one-bar passes after FREEZE TO PATTERN
 //   engine_mod_envelopes       16 retriggering attack, hold and decay envelopes routed to cutoff
 //   sequencer_gate_offs        one block of MIDI gate releases with no transposed plug-in notes held
 //   engine_16_scratch          16 playing stereo samples scrubbed bidirectionally by the touch strip
@@ -136,7 +137,10 @@ namespace
 {
 constexpr int N = engine::kBlockFrames;
 
-void sequencerBench(bench::State& state, bool polymeter, bool zeroLocks = false, int genCell = -1, bool conditions = false)
+enum class Conditions { Off, Pattern, Frozen };
+
+void sequencerBench(bench::State& state, bool polymeter, bool zeroLocks = false, int genCell = -1,
+                    Conditions conditions = Conditions::Off)
 {
     const bool generate = genCell >= 0;
     model::Pattern pattern;
@@ -150,7 +154,9 @@ void sequencerBench(bench::State& state, bool polymeter, bool zeroLocks = false,
             for (int s = 0; s < pattern.loops.length[t]; ++s)
                 pattern.cells[t][s].trig = model::Trig::Full;
             pattern.setLock({1, static_cast<std::uint8_t>(t), model::LockSlot::Probability, 37.0});
-            if (conditions)
+            if (conditions == Conditions::Frozen)
+                pattern.loops.conditionLength[t] = base::kStepsPerBar;
+            if (conditions != Conditions::Off)
                 for (int s = 0; s < pattern.loops.length[t]; ++s)
                     pattern.setLock({static_cast<std::uint8_t>(s), static_cast<std::uint8_t>(t),
                                      model::LockSlot::Condition, 3.0 + t});
@@ -363,7 +369,12 @@ BENCH(sequencer_generate_euclid, 18000)
 
 BENCH(sequencer_conditions, 18000)
 {
-    sequencerBench(state, true, false, -1, true);
+    sequencerBench(state, true, false, -1, Conditions::Pattern);
+}
+
+BENCH(sequencer_frozen_passes, 18000)
+{
+    sequencerBench(state, true, false, -1, Conditions::Frozen);
 }
 
 BENCH(engine_mod_envelopes, 18000)

@@ -339,8 +339,8 @@ struct SequencePart
             const auto* probability = pat.lock(s, t, model::LockSlot::Probability);
             const int chance = probability ? static_cast<int>(std::lround(probability->value)) : track.seq.probability;
             const auto grid = own ? run.tick + clock.tick : engine::seq::GenClock{run.tick + clock.tick}.sixteenth();
-            const bool note = d.play && (! param || voiced) &&
-                              model::condition::plays(condition, pos.passAt(clock, genView.patternLength)) &&
+            const auto pass = pos.passAt(clock, genView.patternLength, pat.loops.conditionLength[ti]);
+            const bool note = d.play && (! param || voiced) && model::condition::plays(condition, pass) &&
                               engine::seq::Sequencer::chanceWins(seed, starts, grid, t, chance);
             if (note)
             {

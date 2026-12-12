@@ -2,16 +2,19 @@
 // what a MIDI or AS-1 track's MIDI FX chain plays for a pattern, written into real steps.
 //
 //   Refused (Freeze::why): a PLUGIN or audio track, no MIDI FX on the track (empty or bypassed slots), the pattern's
-//   MIDI FX already OFF for the track, no steps on the track, or no empty pattern in the scene.
+//   MIDI FX already OFF for the track, no steps on the track, no empty pattern in the scene when copying,
+//   or a combined A:B cycle longer than BAR MODE allows.
 //
 //   Render  a private Engine (as domain/Render: its own bridge and EngineSync, fed a copy of the project in which the
 //           scene's other tracks are silent) plays the pattern on loop at the scene's tempo with the project's SWING,
-//           TRANSPOSE and MASTER KEY, and the chain's output for the track is taken after a warm-up of 16 bars (at
-//           most 40 s), so tails of the previous pass are in it, as on loop playback. FOLLOW ACTIONS are off there.
-//   Length  the fewest whole passes after which the output repeats (each note has its twin one period later, within
-//           two samples), within four bars or one pass of a longer pattern. Output that never repeats (VELOCITY / ARP RANDOM, RATCHET PROBABILITY,
-//           DRUNK) takes that capture window for one possible take (FreezeReport::repeats = false). The
-//           window is cut where no note is near, so a note on the pass boundary is taken once.
+//           TRANSPOSE and MASTER KEY. A warm-up lets tails carry over as on loop playback. Aim for 16 bars or
+//           40 seconds, whichever comes first, aligned to whole A:B cycles (at least one) so the take starts on
+//           the same phase as PLAY. The warm-up consumes 1ST. FOLLOW ACTIONS are off during rendering.
+//   Length  the fewest whole cycles after which the output repeats (each note has its twin one period later,
+//           within two samples). One cycle spans enough passes to restart every recurring condition together.
+//           The capture window holds as many whole cycles as fit in four bars, or one longer cycle. For output
+//           that never repeats (VELOCITY / ARP RANDOM, RATCHET PROBABILITY, DRUNK), keep the window as one
+//           possible take (FreezeReport::repeats = false). Cut where no note is near to take a boundary note once.
 //   Fit     notes at the same time (within one OFFSET unit, 1/48 step) with velocities within 2 and lengths within
 //           a quarter step share a step as a chord (up to four; one on AS-1); the same key twice at the same time is
 //           one note, the louder (merged). The chords take steps in their order, as many as fit and then as near to
@@ -25,10 +28,11 @@
 //           with the chord's velocity and offset, and the locks NOTE (less the track's TRANSPOSE, which playback adds
 //           again), NOTE2–4 (intervals; OFF where the track's own would add a note), VELOCITY and LENGTH (0.25–64
 //           steps: shorter notes play 0.25, counted as short), RETRIGGER CNT 1 and OFF SET where the track's own
-//           would change the step, and PROBABILITY 100 where the track's own is lower (the render rolled it already).
+//           would change the step, and ALWAYS and PROBABILITY 100 where the track defaults would gate it again.
 //           A frozen length longer than the source repeats the other tracks' columns and every motion lane, and what
 //           counts the source's passes is kept where it can be (Longer).
-//   Longer  a frozen pattern of N passes is one pass of the target. Each motion lane gets its points in every pass,
+//   Longer  a frozen pattern of N passes is one pass of the target. Other tracks with conditional triggers keep
+//           counting the original passes on both grids. Each motion lane gets its points in every pass,
 //           with the value a pass ends with and the next starts with at the pass end (repeatLane). RESET PATTERN, when
 //           another track has a loop or RATE of its own that the restart with every pass changes (a pass holds no whole
 //           number of its loops, or with SWING an odd number of its grid points), becomes the BARS reset of the
