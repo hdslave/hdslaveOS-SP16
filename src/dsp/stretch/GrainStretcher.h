@@ -72,8 +72,12 @@ protected:
     virtual void resetCore() noexcept = 0;       // geometry() is the new tier's
     // One grain: the nominal analysis start `anaStart` (core frames, may be negative), `anaHop` core frames after the
     // previous grain's nominal start (0 for the first). The backend reads core frames with readCore and adds `window`
-    // windowed samples per channel into acc(c) (already normalised for the overlap-add).
+    // windowed samples per channel into acc(c), or uses addHalfOverlap for a two-hop window.
     virtual void synthesise(std::int64_t anaStart, int anaHop) noexcept = 0;
+
+    // A two-hop grain can finish the outgoing hop in place and save only
+    // the next overlap. Use this for every channel or use acc() for all.
+    void addHalfOverlap(int c, const float* frame, const float* window) noexcept;
 
     // Core frames [start, start + n) of channel c into dst (zeros before the first frame); start ≥ the oldest kept.
     void readCore(int c, std::int64_t start, int n, float* dst) const noexcept;
@@ -109,6 +113,7 @@ private:
     static Fixed toFixed(double v) noexcept { return static_cast<Fixed>(v * 4294967296.0); }
 
     void emitGrain() noexcept;
+    void shiftOverlap() noexcept;
     void resample() noexcept;
     int fifoLevel() const noexcept { return static_cast<int>(fifoWrite_ - fifoRead_); }
     int ahead() const noexcept { return base::modNear(ahead_, geo_.hop); } // ahead_ % hop
@@ -116,7 +121,7 @@ private:
     double sampleRate_ = 44100.0;
     int channels_ = 2, maxBlock_ = 64, maxIn_ = 0;
     int tier_ = 0, pendingTier_ = 0, ahead_ = 0;
-    bool reference_ = false;
+    bool reference_ = false, wroteHop_ = false;
     Geometry geo_ {};
     double timeRatio_ = 1.0, pitch_ = 1.0, ratio_ = 1.0;
     Fixed anaHop_ = 0, step_ = kOne; // Ha (core frames), resampler step (input frames per core frame)

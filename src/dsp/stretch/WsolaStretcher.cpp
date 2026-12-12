@@ -414,7 +414,7 @@ void WsolaStretcher::synthesise(std::int64_t anaStart, int anaHop) noexcept
     for (int c = 0; c < channels(); ++c)
     {
         const float* frame = coreSpan(c, actual, w, frame_.data());
-        k::addWindowed(acc(c), frame, win_.data(), w);
+        addHalfOverlap(c, frame, win_.data());
     }
 }
 

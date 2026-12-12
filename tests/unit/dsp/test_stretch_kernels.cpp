@@ -387,7 +387,8 @@ TEST_CASE("stretch: the grouped resampler and search give the reference paths' o
         const bool burst = (i / 9000) % 4 == 1, quiet = (i / 9000) % 4 == 3;
         const float tone = 0.4f * std::sin(0.031f * t) + 0.2f * std::sin(0.0731f * t + 1.0f);
         inL[static_cast<std::size_t>(i)] = quiet ? 0.0f : (burst ? 0.5f * uni(rng) : tone);
-        inR[static_cast<std::size_t>(i)] = quiet ? 0.0f : (burst ? 0.5f * uni(rng) : 0.3f * std::sin(0.047f * t));
+        // A silent inverted channel exercises the sign of zero in the fused overlap.
+        inR[static_cast<std::size_t>(i)] = quiet ? -0.0f : (burst ? 0.5f * uni(rng) : 0.3f * std::sin(0.047f * t));
     }
     for (const Config& c : configs)
     {

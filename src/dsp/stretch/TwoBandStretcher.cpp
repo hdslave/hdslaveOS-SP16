@@ -516,12 +516,29 @@ private:
         const int radius = step_ * (kCount / 2);
         lastCandidate_ = static_cast<int>((radius + room) / step_);
         origin_ = target - radius;
-        for (int k = 0; k < kCount + length_ - 1; ++k)
+        const int count = kCount + length_ - 1;
+        const int span = (count - 1) * step_;
+        const Frame first = static_cast<Frame>(origin_);
+        // Integer strides retain the same fractional offset throughout the
+        // strip if the last position can represent it without rounding.
+        if (origin_ >= start_ && first + span + 1 < end && origin_ + span - span == origin_)
         {
-            const double p = origin_ + k * step_;
-            const auto x = p < static_cast<double>(start_) ? Stereo{} : data.read(p, end);
-            strip_[k] = side ? x.l - x.r : x.l + x.r;
+            const float t = static_cast<float>(origin_ - first);
+            for (int k = 0; k < count; ++k)
+            {
+                const Frame pos = first + k * step_;
+                const auto a = data.at(pos);
+                const auto x = t == 0.0f ? a : a + (data.at(pos + 1) - a) * t;
+                strip_[k] = side ? x.l - x.r : x.l + x.r;
+            }
         }
+        else
+            for (int k = 0; k < count; ++k)
+            {
+                const double p = origin_ + k * step_;
+                const auto x = p < static_cast<double>(start_) ? Stereo{} : data.read(p, end);
+                strip_[k] = side ? x.l - x.r : x.l + x.r;
+            }
         // Each alignment advances by one decimated sample. Sum the first window once, then
         // replace just its outgoing sample. Double precision keeps quiet passages after a hit stable.
         energy_ = 0.0;

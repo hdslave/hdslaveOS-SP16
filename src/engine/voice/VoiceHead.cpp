@@ -232,6 +232,25 @@ void fadeHead(Head& h, int frames) noexcept
     h.delta = h.gain / static_cast<float>(frames);
 }
 
+bool borrowHeadFrames(Head& h, const float* out[2], int n) noexcept
+{
+    // Match readFrames' whole-frame copy path. Keep interpolation, format
+    // conversion, reverse playback, loop seams and zero padding in renderHead.
+    if (n <= 0 || ! h.active || h.finished || ! h.buf || h.dir != 1 || h.step != kOne || h.d < 0 ||
+        static_cast<std::uint32_t>(h.d) != 0 || h.interp != InterpolatorKind::Hermite4 ||
+        h.buf->format != dsp::SampleFormat::Float32)
+        return false;
+    const Fixed limit = h.loop ? h.loopEndD - h.xfade : h.stopD;
+    if (limit - h.d < n * kOne)
+        return false;
+
+    const auto start = kernels::indexOf(h.d);
+    out[0] = h.buf->floats(0) + start;
+    out[1] = channelsOf(h) == 2 ? h.buf->floats(1) + start : out[0];
+    skipHead(h, n);
+    return true;
+}
+
 void renderHead(Head& h, float* const out[2], int n, float* const scratch[2]) noexcept
 {
     int k = 0;

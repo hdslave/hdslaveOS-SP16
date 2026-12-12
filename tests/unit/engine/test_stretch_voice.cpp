@@ -1,6 +1,7 @@
 // TIME STRETCH in the track voice (TrackVoice + engine/voice/stretch/VoiceStretch.h): RESAMPLE speed, MASTER TEMPO
 // length and pitch, the onset, the region end, priming (two MASTER TEMPO starts per block), the governor's hold, the
 // "none" backend, and a click-free retrigger of a stretched note. Every voice call runs on a real-time-marked thread.
+#include "engine/voice/VoiceHead.h"
 #include "engine/voice/stretch/StretcherBank.h"
 #include "unit/engine/VoiceHarness.h"
 
@@ -53,6 +54,67 @@ struct Rig
     }
 };
 } // namespace
+
+TEST_CASE("stretch voice: direct pulls respect the sample region and seam", "[stretch][voice]")
+{
+    using namespace engine::voice;
+    const std::vector<float> left(1024, 0.5f), right(1024, -0.25f);
+    const TestBuffer mono(left), stereo(left, right);
+    const float* src[2] {};
+    for (const TestBuffer* buf : {&mono, &stereo})
+    {
+        Head h;
+        beginHead(h, buf->get(), Region {32, 96, 640, true, false}, kernels::kOne, InterpolatorKind::Hermite4);
+        const auto at = h.d;
+        CHECK_FALSE(borrowHeadFrames(h, src, 577)); // one frame into the 64-frame seam
+        CHECK(h.d == at);
+        REQUIRE(borrowHeadFrames(h, src, 576));
+        CHECK(src[0] == buf->channel(0) + 32);
+        CHECK(src[1] == buf->channel(1) + 32);
+        CHECK(h.position() == 608);
+        CHECK_FALSE(borrowHeadFrames(h, src, 1));
+        CHECK(h.position() == 608);
+        endHead(h);
+
+        beginHead(h, buf->get(), Region {32, 32, 640}, kernels::kOne, InterpolatorKind::Hermite4);
+        CHECK_FALSE(borrowHeadFrames(h, src, 641));
+        REQUIRE(borrowHeadFrames(h, src, 640));
+        CHECK(h.finished);
+        CHECK_FALSE(borrowHeadFrames(h, src, 1));
+        endHead(h);
+        CHECK(buf->refs() == 0);
+    }
+}
+
+TEST_CASE("stretch voice: non-copy reads leave the head for the regular renderer", "[stretch][voice]")
+{
+    using namespace engine::voice;
+    const TestBuffer buf(std::vector<float>(512, 0.25f));
+    const float* src[2] {};
+    auto check = [&](const dsp::SampleBuffer* sample, bool reverse, Fixed step, Fixed offset, InterpolatorKind kind)
+    {
+        Head h;
+        beginHead(h, sample, Region {0, 0, 512, false, reverse}, step, kind);
+        h.d += offset;
+        const auto at = h.d;
+        CHECK_FALSE(borrowHeadFrames(h, src, 64));
+        CHECK(h.d == at);
+        CHECK_FALSE(h.finished);
+        endHead(h);
+    };
+    const auto one = kernels::kOne;
+    check(buf.get(), true, one, 0, InterpolatorKind::Hermite4);
+    check(buf.get(), false, one / 2, 0, InterpolatorKind::Hermite4);
+    check(buf.get(), false, one, one / 2, InterpolatorKind::Hermite4);
+    check(buf.get(), false, one, 0, InterpolatorKind::Sinc16);
+    for (auto format : {dsp::SampleFormat::Int16, dsp::SampleFormat::Int24})
+    {
+        std::unique_ptr<dsp::SampleBuffer, dsp::SampleBufferDeleter> packed(
+            dsp::allocateSampleBuffer(512, 2, kRate, format));
+        REQUIRE(packed);
+        check(packed.get(), false, one, 0, InterpolatorKind::Hermite4);
+    }
+}
 
 TEST_CASE("stretch voice: RESAMPLE plays at project / sample BPM and ignores PITCH", "[stretch][voice]")
 {
