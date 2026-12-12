@@ -171,11 +171,8 @@ void WsolaStretcher::scanAttacks(std::int64_t center, int hop, int radius) noexc
     while (scanned_ < end)
     {
         const int n = static_cast<int>(std::min<std::int64_t>(end - scanned_, 2 * hop - tile));
-        float* l = frame_.data();
-        float* r = channels() > 1 ? tmp_.data() : l;
-        readCore(0, scanned_ - 1, n + 1, l);
-        if (channels() > 1)
-            readCore(1, scanned_ - 1, n + 1, r);
+        const float* l = coreSpan(0, scanned_ - 1, n + 1, frame_.data());
+        const float* r = channels() > 1 ? coreSpan(1, scanned_ - 1, n + 1, tmp_.data()) : l;
         auto edge = [&](int i) { return std::abs(l[i + 1] - l[i]) + std::abs(r[i + 1] - r[i]); };
         for (int off = 0; off < n; off += tile)
         {
@@ -232,15 +229,19 @@ void WsolaStretcher::scanAttacks(std::int64_t center, int hop, int radius) noexc
     }
 }
 
-void WsolaStretcher::readMid(std::int64_t start, int n, float* mid) noexcept
+// Return the right channel as well so a cancelled mid can use it directly.
+const float* WsolaStretcher::readMid(std::int64_t start, int n, float* mid) noexcept
 {
-    readCore(0, start, n, mid);
-    if (channels() == 2)
+    if (channels() == 1)
     {
-        readCore(1, start, n, tmp_.data());
-        for (int i = 0; i < n; ++i)
-            mid[i] += tmp_[static_cast<std::size_t>(i)];
+        readCore(0, start, n, mid);
+        return mid;
     }
+    const float* l = coreSpan(0, start, n, mid);
+    const float* r = coreSpan(1, start, n, tmp_.data());
+    for (int i = 0; i < n; ++i)
+        mid[i] = l[i] + r[i];
+    return r;
 }
 
 // A sub-bass cycle can be much longer than the usual search window. Match smooth
@@ -384,14 +385,14 @@ void WsolaStretcher::synthesise(std::int64_t anaStart, int anaHop) noexcept
     {
         // The template: the natural continuation of the previous grain over the overlap.
         float* t = tmpl_.data();
-        readMid(prevActual_ + hs, overlap, t);
+        const float* right = readMid(prevActual_ + hs, overlap, t);
         float tmplEnergy = k::dot(t, t, overlap);
         // The mid can vanish in wide stereo. Use the same channel for both sides of
         // the correlation when that happens. Both output channels retain one offset.
-        const bool cancelled = channels() == 2 && tmplEnergy < 0.01f * k::dot(tmp_.data(), tmp_.data(), overlap);
+        const bool cancelled = channels() == 2 && tmplEnergy < 0.01f * k::dot(right, right, overlap);
         if (cancelled)
         {
-            std::copy_n(tmp_.data(), overlap, t);
+            std::copy_n(right, overlap, t);
             tmplEnergy = k::dot(t, t, overlap);
         }
         int step = coarseStep();
@@ -412,8 +413,8 @@ void WsolaStretcher::synthesise(std::int64_t anaStart, int anaHop) noexcept
     prevActual_ = actual;
     for (int c = 0; c < channels(); ++c)
     {
-        readCore(c, actual, w, frame_.data());
-        k::addWindowed(acc(c), frame_.data(), win_.data(), w);
+        const float* frame = coreSpan(c, actual, w, frame_.data());
+        k::addWindowed(acc(c), frame, win_.data(), w);
     }
 }
 

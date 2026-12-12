@@ -24,6 +24,7 @@
 //   engine_16_master_tempo     16 MASTER TEMPO voices (the stretcher's worst case; the governor holds new notes)
 //   engine_16_two_band         the same 16 tracks using TWO BAND
 //   engine_16_retrigger_*      repeated bass pad launches, one callback per timing sample
+//   engine_16_chord_*          sustained chord from 120 to 96 BPM, one callback per timing sample
 //   engine_16_grain            16 TIME STRETCH GRAIN voices at the default knobs (a voice = (this − empty) / 16)
 //   engine_16_grain_dense      the same with every grain busy: SIZE and DENSITY at 127, SPREAD 127 (no grain reads
 //                              at the sample's own rate, so none takes the copy path), SPRAY 64
@@ -280,16 +281,16 @@ void postPads(engine::bridge::EngineBridge& b)
 
 // 16 looping voices, started from the pads, the transport running.
 void voices(Engine& e, engine::bridge::EngineBridge& b, const dsp::SampleBuffer* buf, int stretch, Io& io,
-            bool unity = false)
+            float pitch = 3.0f, float tempo = 100.0f)
 {
     for (int t = 0; t < base::kTracks; ++t)
     {
         b.installSample(0, t, buf, false, 120.0f);
         b.setParam(ParamId::PlaybackLoop, trackScope(t), 1.0f);
-        b.setParam(ParamId::PlaybackPitch, trackScope(t), unity ? 0.0f : 3.0f);
+        b.setParam(ParamId::PlaybackPitch, trackScope(t), pitch);
         b.setParam(ParamId::PlaybackStretch, trackScope(t), static_cast<float>(stretch));
     }
-    b.setParam(ParamId::ProjectTempo, base::Scope::project(), unity ? 120.0f : 100.0f);
+    b.setParam(ParamId::ProjectTempo, base::Scope::project(), tempo);
     b.transport(engine::TransportCmd::Play);
     e.process(io.io);
     postPads(b);
@@ -732,16 +733,38 @@ BENCH(engine_16_voices_forkjoin, 111000)
 
 namespace
 {
-void stretchVoices(bench::State& state, int mode, bool retrigger = false)
+enum class StretchLoad { Sine, Retrigger, Chord };
+
+dsp::SampleBuffer* sustainedChord()
+{
+    // A one-second loop with whole cycles, so the seam needs no attack.
+    auto* b = dsp::allocateSampleBuffer(44100, 2, 44100.0);
+    for (int c = 0; c < 2; ++c)
+    {
+        float* x = dsp::writableChannel(b, c);
+        for (int i = 0; i < 44100; ++i)
+        {
+            const float t = 6.283185307f * static_cast<float>(i) / 44100.0f;
+            x[i] = 0.1f * (std::sin(110 * t) + std::sin(139 * t + static_cast<float>(c)) + std::sin(165 * t));
+        }
+    }
+    return b;
+}
+
+void stretchVoices(bench::State& state, int mode, StretchLoad load = StretchLoad::Sine)
 {
     auto e = std::make_unique<Engine>();
     e->prepare(engine::EngineConfig {});
-    auto* buf = retrigger ? stereoSine(0.00784f) : stereoSine();
+    const bool retrigger = load == StretchLoad::Retrigger;
+    auto* buf = load == StretchLoad::Chord ? sustainedChord() : stereoSine(retrigger ? 0.00784f : 0.031f);
     Io io;
     {
         engine::bridge::EngineBridge b(*e);
-        voices(*e, b, buf, mode, io);
-        if (retrigger)
+        if (load == StretchLoad::Chord)
+            voices(*e, b, buf, mode, io, 0.0f, 96.0f);
+        else
+            voices(*e, b, buf, mode, io);
+        if (load != StretchLoad::Sine)
             state.disableBatching();
         unsigned block = 0;
         state.run([&] {
@@ -758,8 +781,10 @@ void stretchVoices(bench::State& state, int mode, bool retrigger = false)
 
 BENCH(engine_16_master_tempo, 400000) { stretchVoices(state, 2); }
 BENCH(engine_16_two_band, 400000) { stretchVoices(state, 5); }
-BENCH(engine_16_retrigger_master_tempo, 400000) { stretchVoices(state, 2, true); }
-BENCH(engine_16_retrigger_two_band, 400000) { stretchVoices(state, 5, true); }
+BENCH(engine_16_retrigger_master_tempo, 400000) { stretchVoices(state, 2, StretchLoad::Retrigger); }
+BENCH(engine_16_retrigger_two_band, 400000) { stretchVoices(state, 5, StretchLoad::Retrigger); }
+BENCH(engine_16_chord_master_tempo, 400000) { stretchVoices(state, 2, StretchLoad::Chord); }
+BENCH(engine_16_chord_two_band, 400000) { stretchVoices(state, 5, StretchLoad::Chord); }
 
 // The same at time ratio 1, pitch 0 (project tempo = sample tempo): WSOLA skips its search.
 BENCH(engine_16_master_tempo_unity, 400000)
@@ -770,7 +795,7 @@ BENCH(engine_16_master_tempo_unity, 400000)
     Io io;
     {
         engine::bridge::EngineBridge b(*e);
-        voices(*e, b, buf, 2, io, true);
+        voices(*e, b, buf, 2, io, 0.0f, 120.0f);
         state.run([&] {
             e->process(io.io);
             bench::doNotOptimize(io.bufs[0][3]);

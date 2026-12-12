@@ -64,7 +64,7 @@ private:
     int coarseStep() const noexcept { return stepFor(quality()); }
     void scanAttacks(std::int64_t center, int hop, int radius) noexcept;
     bool matchBass(std::int64_t nominal, bool single, float energy, std::int64_t& actual, int& stepSize) noexcept;
-    void readMid(std::int64_t start, int n, float* mid) noexcept;
+    const float* readMid(std::int64_t start, int n, float* mid) noexcept;
 
     std::vector<float> win_, frame_, tmp_;
     std::vector<float> region_, tmpl_, regionD_, tmplD_, corr_;

@@ -77,6 +77,16 @@ protected:
 
     // Core frames [start, start + n) of channel c into dst (zeros before the first frame); start ≥ the oldest kept.
     void readCore(int c, std::int64_t start, int n, float* dst) const noexcept;
+    // Borrow contiguous core samples directly. Silence padding and ring
+    // boundaries still need the caller's preallocated scratch.
+    const float* coreSpan(int c, std::int64_t start, int n, float* scratch) const noexcept
+    {
+        const auto at = start & coreMask_;
+        if (! reference_ && start >= 0 && start + n <= coreWritten_ && at + n <= coreMask_ + 1)
+            return core_[static_cast<std::size_t>(c)].data() + at;
+        readCore(c, start, n, scratch);
+        return scratch;
+    }
     // Sparse probes inside the same retained, written interval as readCore().
     float coreSample(int c, std::int64_t pos) const noexcept
     {

@@ -186,40 +186,81 @@ inline float finishDot(F32x4 acc, const float* a, const float* b, int i, int n) 
         s += a[i] * b[i];
     return s;
 }
+
+inline F32x4 hermite4(F32x4 xm1, F32x4 x0, F32x4 x1, F32x4 x2, F32x4 f) noexcept
+{
+    const F32x4 c1 = (x1 - xm1) * 0.5f;
+    const F32x4 c2 = ((xm1 - x0 * 2.5f) + x1 * 2.0f) - x2 * 0.5f;
+    const F32x4 c3 = (x2 - xm1) * 0.5f + (x0 - x1) * 1.5f;
+    return ((c3 * f + c2) * f + c1) * f + x0;
+}
+
+// Interleave the last two or three offsets too. Small batches in TWO
+// BAND and the fine WSOLA pass otherwise finish with serial dot products.
+template <int Count>
+inline void dotGroup(const float* a, int stride, const float* b, int n, float* out) noexcept
+{
+    F32x4 acc[Count];
+    for (auto& v : acc)
+        v = F32x4::zero();
+    int i = 0;
+    for (; i + 4 <= n; i += 4)
+    {
+        const auto t = F32x4::load(b + i);
+        for (int j = 0; j < Count; ++j)
+            acc[j] = acc[j] + F32x4::load(a + i + j * stride) * t;
+    }
+    for (int j = 0; j < Count; ++j)
+        out[j] = finishDot(acc[j], a + j * stride, b, i, n);
+}
 } // namespace
 
 void dotRun(const float* a, int stride, const float* b, int n, float* out, int count) noexcept
 {
     int j = 0;
     for (; j + 4 <= count; j += 4)
-    {
-        const float* a0 = a + j * stride;
-        const float* a1 = a0 + stride;
-        const float* a2 = a1 + stride;
-        const float* a3 = a2 + stride;
-        F32x4 s0 = F32x4::zero(), s1 = F32x4::zero(), s2 = F32x4::zero(), s3 = F32x4::zero();
-        int i = 0;
-        for (; i + 4 <= n; i += 4)
-        {
-            const F32x4 t = F32x4::load(b + i);
-            s0 = s0 + F32x4::load(a0 + i) * t;
-            s1 = s1 + F32x4::load(a1 + i) * t;
-            s2 = s2 + F32x4::load(a2 + i) * t;
-            s3 = s3 + F32x4::load(a3 + i) * t;
-        }
-        out[j] = finishDot(s0, a0, b, i, n);
-        out[j + 1] = finishDot(s1, a1, b, i, n);
-        out[j + 2] = finishDot(s2, a2, b, i, n);
-        out[j + 3] = finishDot(s3, a3, b, i, n);
-    }
-    for (; j < count; ++j)
+        dotGroup<4>(a + j * stride, stride, b, n, out + j);
+    if (count - j == 3)
+        dotGroup<3>(a + j * stride, stride, b, n, out + j);
+    else if (count - j == 2)
+        dotGroup<2>(a + j * stride, stride, b, n, out + j);
+    else if (count - j == 1)
         out[j] = dot(a + j * stride, b, n);
 }
 
 void hermiteRun(float* const* dst, const float* const* x, int channels, std::int64_t pos, std::int64_t step,
                 int n) noexcept
 {
+    // On exact octaves, whole input positions need no interpolation.
+    // At half speed the four intervening samples share contiguous taps.
+    constexpr std::int64_t one = std::int64_t {1} << 32;
     int k = 0;
+    if ((pos & (one - 1)) == 0)
+    {
+        if (step == 2 * one)
+        {
+            for (int c = 0; c < channels; ++c)
+                for (int i = 0; i < n; ++i)
+                    dst[c][i] = x[c][(pos >> 32) + 2 * static_cast<std::int64_t>(i)];
+            return;
+        }
+        if (step == one / 2)
+        {
+            for (; k + 8 <= n; k += 8, pos += 4 * one)
+                for (int c = 0; c < channels; ++c)
+                {
+                    const float* s = x[c] + (pos >> 32);
+                    float half[4];
+                    hermite4(F32x4::load(s - 1), F32x4::load(s), F32x4::load(s + 1), F32x4::load(s + 2),
+                             F32x4::splat(0.5f)).store(half);
+                    for (int i = 0; i < 4; ++i)
+                    {
+                        dst[c][k + 2 * i] = s[i];
+                        dst[c][k + 2 * i + 1] = half[i];
+                    }
+                }
+        }
+    }
     for (; k + 4 <= n; k += 4)
     {
         const std::int64_t p1 = pos + step, p2 = p1 + step, p3 = p2 + step;
@@ -232,10 +273,7 @@ void hermiteRun(float* const* dst, const float* const* x, int channels, std::int
             F32x4 xm1 = F32x4::load(s + i0 - 1), x0 = F32x4::load(s + i1 - 1), x1 = F32x4::load(s + i2 - 1),
                   x2 = F32x4::load(s + i3 - 1);
             transpose4(xm1, x0, x1, x2);
-            const F32x4 c1 = (x1 - xm1) * 0.5f;
-            const F32x4 c2 = ((xm1 - x0 * 2.5f) + x1 * 2.0f) - x2 * 0.5f;
-            const F32x4 c3 = (x2 - xm1) * 0.5f + (x0 - x1) * 1.5f;
-            (((c3 * f + c2) * f + c1) * f + x0).store(dst[c] + k);
+            hermite4(xm1, x0, x1, x2, f).store(dst[c] + k);
         }
         pos = p3 + step;
     }

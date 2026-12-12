@@ -329,7 +329,9 @@ TEST_CASE("stretch kernels: hermiteRun in four lanes is the frame-by-frame resam
                     INFO("n = " << n << ", step = " << step << ", channels = " << channels << ", offset = " << offset);
                     const auto st = static_cast<std::int64_t>(step * 4294967296.0);
                     std::int64_t pos = (static_cast<std::int64_t>(1 + rng() % 3) << 32) | static_cast<std::int64_t>(rng() & 0xffffffffu);
-                    if (rng() % 5 == 0)
+                    // Exercise both octave shortcuts at every run length, including
+                    // scalar tails, and keep fractional starts for the general path.
+                    if ((offset == 0 && (step == 0.5 || step == 2.0)) || rng() % 5 == 0)
                         pos &= ~std::int64_t {0xffffffff}; // on a frame: the fraction is 0
                     else if (rng() % 7 == 0)
                         pos |= 0xffffffff; // the largest fraction

@@ -46,8 +46,11 @@ template <int Size> struct BandData
     Stereo interpolate(double pos, Frame start) const noexcept
     {
         const Frame i = static_cast<Frame>(pos);
-        const Stereo a = samples[i & (Size - 1)], b = samples[(i + 1) & (Size - 1)];
-        const float t = static_cast<float>(pos - static_cast<double>(i));
+        return interpolate(i, static_cast<float>(pos - static_cast<double>(i)), start);
+    }
+    Stereo interpolate(Frame i, float t, Frame start) const noexcept
+    {
+        const Stereo a = at(i), b = at(i + 1);
         if constexpr (Size == kRing / 2)
         {
             // Cubic interpolation reduces the loss of high frequencies at fractional
@@ -366,6 +369,19 @@ public:
             }
             current_ = at;
         }
+        // Reusing a fraction is exact only if adding and removing the
+        // whole advance preserves it, including at powers of two.
+        else if (interior && (pitch == 1.0 || pitch == 0.5 || pitch == 2.0) &&
+                 current_ + n * pitch - n * pitch == current_ &&
+                 (single_ || previous_ + n * pitch - n * pitch == previous_))
+        {
+            if (pitch == 0.5)
+                mixFixed<1>(data, dst, n);
+            else if (pitch == 1.0)
+                mixFixed<2>(data, dst, n);
+            else
+                mixFixed<4>(data, dst, n);
+        }
         else if (interior)
             mix<true>(data, pitch, end, dst, n);
         else
@@ -401,6 +417,32 @@ private:
             return y;
         const double taper = std::min(128.0, limit - static_cast<double>(start_));
         return y * static_cast<float>(std::min(1.0, available / taper));
+    }
+
+    // Whole or half-sample increments repeat at most two fractional offsets.
+    // Indices are in half frames. Only the octave down uses both offsets.
+    template <int HalfSteps> void mixFixed(const Data& data, Stereo* dst, int n) noexcept
+    {
+        const Frame a = static_cast<Frame>(2 * current_), b = static_cast<Frame>(2 * previous_);
+        const float t[2] = {static_cast<float>(current_ - a / 2), static_cast<float>(current_ + 0.5 - (a + 1) / 2)};
+        const float u[2] = {static_cast<float>(previous_ - b / 2), static_cast<float>(previous_ + 0.5 - (b + 1) / 2)};
+        for (int i = 0; i < n; ++i)
+        {
+            const int offset = i * HalfSteps;
+            Stereo y = data.interpolate((a + offset) / 2, t[offset & 1], start_);
+            if (! single_)
+            {
+                const auto tail = data.interpolate((b + offset) / 2, u[offset & 1], start_);
+                y = tail + (y - tail) * window_[phase_ + i];
+            }
+            if constexpr (Hop == kBassHop)
+                dst[i] = y;
+            else
+                dst[i] = dst[i] + y;
+        }
+        current_ += n * HalfSteps * 0.5;
+        if (! single_)
+            previous_ += n * HalfSteps * 0.5;
     }
 
     template <bool Interior>
@@ -629,7 +671,9 @@ public:
             const Frame nextTile = (split_.written & ~(kTile - 1)) + kTile;
             const Frame boundary = std::min(hit, 2 * kRing);
             const double last = clock_ + count * speed_;
-            if (last >= boundary || last + std::min(kAhead, lead_ + growth_ * count) >= nextTile)
+            // last is exclusive. When a batch ends exactly at a tile or
+            // hit, the next batch already handles that boundary.
+            if (last > boundary || last + std::min(kAhead, lead_ + growth_ * count) > nextTile)
             {
                 double at = clock_;
                 int k = 1;

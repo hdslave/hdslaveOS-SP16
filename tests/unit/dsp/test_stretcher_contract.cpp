@@ -291,6 +291,29 @@ TEST_CASE("TWO BAND: pitched stereo hits stay on the timeline across block and r
     }
 }
 
+TEST_CASE("TWO BAND: sustained fractional matches agree across batch and tile boundaries", "[stretch][two-band]")
+{
+    auto s = dsp::stretch::makeTwoBand();
+    s->prepare(kRate, 128, 2);
+    const auto left = sine(150000, 110.0);
+    const auto right = sine(150000, 164.8);
+    for (double time : {0.5, 1.25})
+        for (double pitch : {0.5, 1.0, 2.0})
+        {
+            CAPTURE(time, pitch);
+            s->setRatios(time, pitch);
+            s->reset();
+            const auto a = run(*s, left, right, 70001, 128);
+            s->reset();
+            const auto b = run(*s, left, right, 70001, 13);
+            CHECK_FALSE(a.allocated);
+            CHECK(a.consumed == b.consumed);
+            CHECK((a.l == b.l));
+            CHECK((a.r == b.r));
+            CHECK(rms(a.l, 4096, 69000) > 0.25);
+        }
+}
+
 TEST_CASE("TWO BAND: mono and stereo agree after reset, including the cheaper tier", "[stretch][two-band]")
 {
     auto mono = dsp::stretch::makeTwoBand();
