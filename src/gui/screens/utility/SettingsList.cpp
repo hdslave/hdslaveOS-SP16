@@ -29,6 +29,7 @@
 // editing, tap ‹ / › = step, elsewhere = commit.
 #include "gui/screens/utility/SettingsList.h"
 
+#include "base/BarSelection.h"
 #include "gui/screens/utility/Categories.h"
 
 #include "gui/core/Layout.h"
@@ -107,6 +108,7 @@ constexpr auto kInfo = RowSpec::Kind::Info;
 constexpr RowSpec kSequence[] = {
     {kValue, "PATTERN QUANTIZE", "settings.patternQuantize"},
     {kValue, "BAR MODE", "seq.barMode"},
+    {kValue, "SEQUENCE FOLLOW", base::BarSelection::kFollowSetting},
     {kValue, "PAD STARTS SEQUENCE", "project.padStartsSequence"},
     {kValue, "PATTERN SWITCH", "scene.switchMode"},
     {kValue, "SCENE BPM", "scene.bpmPolicy"},

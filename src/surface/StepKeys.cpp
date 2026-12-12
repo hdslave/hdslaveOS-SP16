@@ -34,14 +34,16 @@ int StepKeys::maxBars() const noexcept
 void StepKeys::syncBars() noexcept
 {
     auto& selection = shell_.barSelection();
-    selection.setFollows(perf_.barMode() == model::BarMode::Eight); // 4 BARS: the chosen bar stays, as stock
+    const bool forceFollow = sequenceFollow_ == base::SequenceFollow::On;
+    selection.setFollows(forceFollow || (sequenceFollow_ == base::SequenceFollow::Auto &&
+                                        perf_.barMode() == model::BarMode::Eight), forceFollow);
     selection.setCount(bars());
 }
 
 void StepKeys::setPlayStep(int step) noexcept
 {
     syncBars();
-    shell_.barSelection().followStep(step);
+    shell_.barSelection().followStep(step, shell_.sequenceStepHeld());
 }
 
 void StepKeys::select(int scene, int pattern)

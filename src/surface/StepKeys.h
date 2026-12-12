@@ -23,12 +23,13 @@
 //   step entry       no mode on and the screen does not take the step keys: a short press of step key n toggles a
 //                    trigger of the selected track on step (bar × 16 + n) of the current pattern (SEQ-040). Holding the
 //                    keys and turning a knob writes locks instead (the shell's UID-166); those releases do not
-//                    toggle. BAR and SHIFT + BAR pin a bar or return to following playback; in BAR MODE 4 BARS a BAR
-//                    key shows its bar until another is pressed, as stock (the lamps as stock too: stockBarLamps).
+//                    toggle. With SEQUENCE FOLLOW enabled, BAR pins a bar or resumes following playback. Auto-follow
+//                    waits for step edits to be released. AUTO follows in 8 BARS and keeps the edit bar in 4 BARS.
 //
 // Message thread.
 #pragma once
 
+#include "base/BarSelection.h"
 #include "base/Limits.h"
 #include "domain/Performer.h" // also model::BarMode (surface may not include model/)
 
@@ -67,6 +68,7 @@ public:
     bool ownsStepKeys() const noexcept { return mode_ != KeyMode::Off; }
     bool patternHeld() const noexcept { return patternDown_; }
     int shownBar() const noexcept; // 1–8, within the current pattern
+    void setSequenceFollow(base::SequenceFollow mode) noexcept { sequenceFollow_ = mode; }
     void syncBars() noexcept;
     void setPlayStep(int step) noexcept;
     int shownScene() const noexcept;
@@ -87,6 +89,7 @@ private:
 
     domain::Performer& perf_;
     ShellPort& shell_;
+    base::SequenceFollow sequenceFollow_ = base::SequenceFollow::Auto;
     KeyMode mode_ = KeyMode::Off;
     KeyMode modeBeforePattern_ = KeyMode::Off;
     int chosenScene_ = 0;

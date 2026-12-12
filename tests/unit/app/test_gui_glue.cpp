@@ -48,6 +48,8 @@ TEST_CASE("SettingsValues: defaults, clamping, persistence")
         CHECK(s.size() == 2);
         CHECK(s.get("lamps.motionSteps", 0) == 0);
         s.set("lamps.motionSteps", 0, 1);
+        CHECK(s.get("sequence.follow", 0) == 0); // AUTO on older settings files
+        s.set("sequence.follow", 0, 2); // ON
     }
     REQUIRE(fs::exists(file));
     {
@@ -58,7 +60,8 @@ TEST_CASE("SettingsValues: defaults, clamping, persistence")
         CHECK(s.get("audio.bufferSize", 0) == 1.0f);
         CHECK(s.get("midi.portMode", 3) == 1.0f);
         CHECK(s.get("lamps.motionSteps", 0) == 1);
-        CHECK(s.size() == 3);
+        CHECK(s.get("sequence.follow", 0) == 2);
+        CHECK(s.size() == 4);
         s.set("audio.bufferSize", 0, 1e9f); // clamped into range
         CHECK(s.get("audio.bufferSize", 0) <= s.spec("audio.bufferSize")->maxValue);
     }

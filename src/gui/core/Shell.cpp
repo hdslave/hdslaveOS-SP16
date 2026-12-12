@@ -239,6 +239,7 @@ void Shell::enterScreen(double nowMs)
     if (! s.meter.empty())
         meter_ = std::make_unique<Meter>(rects.meter, s.meter, &state_, &feeds_);
     touchOwner_ = TouchOwner::None;
+    state_.sequenceStepTouched = false;
     state_.setTouchStepHeld(0);
     dragColumn_ = -1;
     closing_.clear();           // a fading popup may draw state of the screen it belonged to
@@ -1531,6 +1532,8 @@ PopupWidget* Shell::pushPopup(std::unique_ptr<PopupWidget> p)
     if (raw->modal())
     {
         ++state_.popupSerial;
+        state_.sequenceStepTouched = false;
+        state_.setTouchStepHeld(0);
         touchOwner_ = TouchOwner::None;
         dragColumn_ = -1;
         heldButton_ = {};

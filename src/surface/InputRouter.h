@@ -52,6 +52,7 @@ struct SurfaceOptions
     LampBrightness brightness = LampBrightness::Normal;
     // MUTE LED BRIGHTNESS: a muted pad's lamp level (surface::mutedPadLevel), 0 = off.
     std::uint8_t mutedPadLevel = 0;
+    base::SequenceFollow sequenceFollow = base::SequenceFollow::Auto;
     bool motionStepLeds = false; // MOTION STEP LEDS: dim white for motion on steps without a note
     bool accelerate = true; // knob acceleration on the hardware panel's encoders
     int stripApplyTo = 0;   // STRIP ACTS ON (model::ribbon::ApplyTo: HELD PADS, SELECTED TRACK, ALL TRACKS)

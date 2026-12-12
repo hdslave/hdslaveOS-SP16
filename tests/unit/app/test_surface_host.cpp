@@ -57,17 +57,21 @@ struct Rig
         tap(c);
         ev(Kind::Release, Control::Shift, 0);
     }
-    void touch(float x, float y)
+    void screenTouch(float x, float y, int phase)
     {
         hal::ControlEvent e;
         e.kind = Kind::Touch;
         e.control = Control::Screen;
         e.x = static_cast<std::int16_t>(x / gui::touch::kToCanvas);
         e.y = static_cast<std::int16_t>(y / gui::touch::kToCanvas);
-        e.value = gui::touch::kDown;
+        e.value = static_cast<std::int16_t>(phase);
         gui.control(e, now);
-        e.value = gui::touch::kUp;
-        gui.control(e, now += 10);
+    }
+    void touch(float x, float y)
+    {
+        screenTouch(x, y, gui::touch::kDown);
+        now += 10;
+        screenTouch(x, y, gui::touch::kUp);
     }
     std::string_view screen() { return gui.shell().current().id; }
     bool frame() { return gui.surface().frame(now, nullptr); }
@@ -454,6 +458,154 @@ TEST_CASE("surface in the app: Follow stays on the audible bar through wrap and 
     feed.heardPpq = 50.0;
     r.gui.surface().frame(r.now, &feed);
     CHECK(state.bars.shown() == 1);
+}
+
+TEST_CASE("surface in the app: Sequence Follow overrides either bar mode", "[sequence-follow][bar-mode]")
+{
+    const auto mode = GENERATE(model::BarMode::Four, model::BarMode::Eight);
+    Rig r;
+    auto& surface = r.gui.surface();
+    auto& shell = r.gui.shell();
+    auto& values = shell.values();
+    auto& bars = shell.state().bars;
+    REQUIRE(surface.performer().setPatternLength(0, 0, 128));
+    values.set("seq.barMode", 0, static_cast<float>(mode));
+    values.set(base::BarSelection::kFollowSetting, 0, static_cast<float>(base::SequenceFollow::Off));
+
+    engine::UiFeed feed;
+    feed.playing = true;
+    const auto playBar = [&](int bar) {
+        feed.ppq = feed.heardPpq = 4.0 * (bar - 1);
+        return surface.frame(r.now, &feed);
+    };
+    const int lastBar = model::maxBars(mode);
+    CAPTURE(lastBar);
+    playBar(lastBar);
+    CHECK(bars.shown() == 0);
+    r.tap(Control::Bar2);
+    r.tap(Control::Bar2);
+    CHECK(bars.shown() == 1);
+    CHECK_FALSE(bars.following());
+
+    values.set(base::BarSelection::kFollowSetting, 0, static_cast<float>(base::SequenceFollow::On));
+    CHECK(playBar(lastBar));
+    CHECK(bars.shown() == lastBar - 1);
+    CHECK(bars.following());
+    r.tap(Control::Bar1);
+    playBar(3);
+    CHECK(bars.shown() == 0);
+    CHECK_FALSE(bars.following());
+    r.tap(Control::Bar1);
+    CHECK(bars.shown() == 2);
+    CHECK(bars.following());
+    values.set(base::BarSelection::kFollowSetting, 0, static_cast<float>(base::SequenceFollow::Off));
+    playBar(1);
+    CHECK(bars.shown() == 2);
+    CHECK(surface.performer().patternLength(0, 0) == lastBar * base::kStepsPerBar);
+    CHECK(r.bus.project().scenes[0].patterns[0].length == 128);
+
+    const auto other = mode == model::BarMode::Four ? model::BarMode::Eight : model::BarMode::Four;
+    values.set("seq.barMode", 0, static_cast<float>(other));
+    playBar(model::maxBars(other));
+    CHECK_FALSE(bars.following());
+    CHECK(bars.shown() == 2);
+    values.set(base::BarSelection::kFollowSetting, 0, static_cast<float>(base::SequenceFollow::On));
+    playBar(model::maxBars(other));
+    CHECK(bars.following());
+    CHECK(bars.shown() == model::maxBars(other) - 1);
+}
+
+TEST_CASE("surface in the app: Sequence Follow waits for physical and touch steps to release", "[sequence-follow]")
+{
+    const auto mode = GENERATE(model::BarMode::Four, model::BarMode::Eight);
+    Rig r;
+    auto& surface = r.gui.surface();
+    auto& shell = r.gui.shell();
+    auto& state = shell.state();
+    REQUIRE(surface.performer().setPatternLength(0, 0, 128));
+    shell.values().set("seq.barMode", 0, static_cast<float>(mode));
+    shell.values().set(base::BarSelection::kFollowSetting, 0, static_cast<float>(base::SequenceFollow::On));
+    REQUIRE(shell.open("track.sequence"));
+
+    engine::UiFeed feed;
+    feed.playing = true;
+    const auto playBar = [&](int bar) {
+        feed.ppq = feed.heardPpq = 4.0 * (bar - 1);
+        surface.frame(r.now, &feed);
+    };
+    playBar(2);
+    REQUIRE(state.bars.shown() == 1);
+    r.ev(Kind::Press, Control::Step1);
+    playBar(3);
+    CHECK(state.bars.shown() == 1);
+    CHECK(state.heldPatternStep() == 17);
+    surface::LampFrame lamps;
+    surface.router().lamps(lamps, {.playing = true, .playStep = 32}, r.now);
+    CHECK(lamps[Control::BarPosition3].mode == surface::LampMode::On);
+    r.ev(Kind::Turn, Control::Knob1, 2);
+    const auto& pattern = r.bus.project().scenes[0].patterns[0];
+    CHECK(pattern.lock(16, 0, model::LockSlot::Offset) != nullptr);
+    CHECK(pattern.lock(32, 0, model::LockSlot::Offset) == nullptr);
+
+    r.screenTouch(100, 240, gui::touch::kDown); // step 17, before the long-press threshold
+    REQUIRE(state.sequenceStepTouched);
+    r.ev(Kind::Release, Control::Step1, 0);
+    CHECK(state.heldPatternStep() == 0);
+    playBar(4);
+    CHECK(state.bars.shown() == 1);
+    gui::DrawList draw;
+    r.now += 550;
+    shell.frame(draw, r.now);
+    CHECK(state.heldPatternStep() == 17);
+    r.screenTouch(100, 240, gui::touch::kUp);
+    CHECK(state.heldPatternStep() == 0);
+    playBar(4);
+    CHECK(state.bars.shown() == 3);
+
+    r.screenTouch(100, 240, gui::touch::kDown);
+    playBar(1);
+    CHECK(state.bars.shown() == 3);
+    r.tap(Control::Home); // navigation cancels the pending touch
+    playBar(1);
+    CHECK(state.bars.shown() == 0);
+}
+
+TEST_CASE("surface in the app: an idle SEQUENCE touch reaches long-press and a popup cancels it", "[sequence-follow]")
+{
+    Rig r;
+    auto& shell = r.gui.shell();
+    auto& state = shell.state();
+    REQUIRE(shell.open("track.sequence"));
+    gui::DrawList draw;
+    r.now += 1000;
+    shell.frame(draw, r.now);
+
+    r.screenTouch(100, 240, gui::touch::kDown);
+    shell.frame(draw, r.now);
+    REQUIRE(state.sequenceStepTouched);
+    CHECK(state.heldPatternStep() == 0);
+    CHECK_FALSE(shell.dirty(r.now + 450.0));
+    r.now += 550;
+    REQUIRE(shell.dirty(r.now));
+    shell.frame(draw, r.now);
+    CHECK(state.heldPatternStep() == 1);
+
+    gui::MessageRequest message;
+    message.title = "Confirm";
+    shell.showMessage(std::move(message));
+    REQUIRE(shell.topPopup() != nullptr);
+    CHECK_FALSE(state.sequenceStepTouched);
+    CHECK(state.heldPatternStep() == 0);
+    r.screenTouch(100, 240, gui::touch::kUp);
+    CHECK(state.heldPatternStep() == 0);
+
+    r.tap(Control::Back);
+    REQUIRE(shell.topPopup() == nullptr);
+    r.screenTouch(100, 240, gui::touch::kDown);
+    r.now += 550;
+    r.screenTouch(100, 240, gui::touch::kUp); // lift after the deadline, before another paint
+    r.ev(Kind::Turn, Control::Knob1, 2);
+    CHECK(r.bus.project().scenes[0].patterns[0].lock(0, 0, model::LockSlot::Offset) == nullptr);
 }
 
 TEST_CASE("surface in the app: BAR still selects an edit page while PATTERN takes the step keys")

@@ -209,9 +209,10 @@ public:
                                               focus_ == 4 && canRandomize, "SLICES"});
     }
 
-    bool dirty(double) const override
+    bool dirty(double nowMs) const override
     {
-        return targets_.any() || (host_ != nullptr && host_->state().playing) || sliceGridSize() != drawnSliceCount_;
+        return touchHoldDue(nowMs) || targets_.any() || (host_ != nullptr && host_->state().playing) ||
+               sliceGridSize() != drawnSliceCount_;
     }
 
     bool handle(const hal::ControlEvent& e, UiContext& ctx) override
@@ -638,13 +639,14 @@ private:
         const float x = touch::x(e), y = touch::y(e);
         if (e.value == touch::kUp)
         {
-            if (touchStep_ > 0)
+            if (host_->state().sequenceStepTouched)
             {
                 if (heldByTouch_)
                     host_->state().setTouchStepHeld(0);
-                else
+                else if (! touchHoldDue(ctx.nowMs))
                     toggleTarget(touchStep_);
             }
+            host_->state().sequenceStepTouched = false;
             touchStep_ = 0;
             heldByTouch_ = false;
             pressed_ = -1;
@@ -661,6 +663,7 @@ private:
         if (const int n = StepGrid::stepAt(x, y); n > 0)
         {
             touchStep_ = firstStep() + n;
+            host_->state().sequenceStepTouched = true;
             touchAtMs_ = ctx.nowMs;
             heldByTouch_ = false;
             return true;
@@ -707,11 +710,15 @@ private:
     }
 
     // --- per frame: long-press hold ---
+    bool touchHoldDue(double nowMs) const noexcept
+    {
+        return host_ != nullptr && host_->state().sequenceStepTouched && ! heldByTouch_ &&
+               nowMs - touchAtMs_ >= kLongPressMs;
+    }
+
     void sync(double nowMs)
     {
-        if (host_ == nullptr)
-            return;
-        if (touchStep_ > 0 && ! heldByTouch_ && nowMs - touchAtMs_ >= kLongPressMs)
+        if (touchHoldDue(nowMs))
         {
             heldByTouch_ = true;
             host_->state().setTouchStepHeld(touchStep_); // a long-press holds the step

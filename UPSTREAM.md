@@ -102,6 +102,9 @@ The 128-frame, three-period default follows [LiveSP16's buffer profile](https://
 The stock LFO word and destination mappings follow [freesp16's importer correction](https://github.com/freesp16/freesp16/commit/64c7ba48).
 The SP-16 sidecar carries native LFO destinations and sync divisions that the stock file cannot represent.
 
+The [Sequence Follow port](https://github.com/freesp16/freesp16/pull/60) pauses bar following during physical and touch
+step edits. DriftOS adds AUTO to preserve the existing defaults for 4 BARS and 8 BARS.
+
 The standalone [PING PONG DELAY](https://github.com/freesp16/freesp16/commit/992473ad) is available in all native effect slots.
 The stock sequencer codec follows the [OFFSET and RETRIGGER SPEED corrections](https://github.com/freesp16/freesp16/commit/4ba6fdc4)
 and the shared MIDI and AS-1 lock assignments from the LFO correction. Earlier hdslaveOS sidecars retain the

@@ -83,6 +83,7 @@ struct UiState
     bool playing = false, recArmed = false, dirty = false;
     bool shift = false; // SHIFT held: fine steps or the strip's SHIFT page (UID-161)
     int stepHeld = 0;   // 1–16 for the held step shown in the knob strip, 0 = none
+    bool sequenceStepTouched = false; // from touch down, including before the long-press threshold
     base::BarSelection bars;
     int stepEntry = 0; // FULL, HALF, PARAM for physical step entry
     // BYPASS mode (UI-221): lit by the context bar's BYPASS; while on, a tap or push on a bypassable module toggles

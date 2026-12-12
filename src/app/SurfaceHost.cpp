@@ -59,6 +59,10 @@ public:
     int selectedTrack() const override { return (shell_.state().selectedTrack - 1) & (base::kTracks - 1); }
     void selectTrack(int track0) override { shell_.selectTrack((track0 & (base::kTracks - 1)) + 1); }
     base::BarSelection& barSelection() override { return shell_.state().bars; }
+    bool sequenceStepHeld() const override
+    {
+        return shell_.state().heldPatternStep() > 0 || shell_.state().sequenceStepTouched;
+    }
     int stepEntry() const override { return shell_.state().stepEntry; }
     bool stepKeyEdited(int key) const override
     {
@@ -278,6 +282,7 @@ void SurfaceHost::readSettings()
     o.brightness = static_cast<surface::LampBrightness>(std::clamp(get("lamps.brightness"), 0, 3));
     o.mutedPadLevel = surface::mutedPadLevel(get("lamps.mutedBrightness")); // MUTE LED BRIGHTNESS
     o.motionStepLeds = get("lamps.motionSteps") != 0;
+    o.sequenceFollow = static_cast<base::SequenceFollow>(get(base::BarSelection::kFollowSetting));
     namespace at = model::aftertouch; // AFTERTOUCH FEEL (machine): the static stages of the pad pressure
     o.pressureFeel.sensitivity = std::clamp(get("pads.atSensitivity"), at::kSensitivityMin, at::kSensitivityMax);
     o.pressureFeel.curve = static_cast<domain::VelocityCurve>(

@@ -154,9 +154,12 @@ In the solo view, tracks **2** and **11** are soloed. Track **6** is muted, and 
   use the same buttons to set the pattern length. Increasing LENGTH fills the added space by repeating the current
   pattern's steps and their parameter locks. Native projects and packages save all eight bars. Stock plays the first four.
   UTILITY › PLAYBACK › SEQUENCE › BAR MODE switches between 8 BARS (the default)
-  and 4 BARS, which works like the stock unit: patterns have up to four bars, BAR 1–4 select the edit bar without
-  following playback, and SHIFT + BAR, the bar 5–8 lights and the BAR5–BAR8 page are gone. A longer pattern plays and
-  shows its first four bars there; bars 5–8 stay saved and come back in 8 BARS.
+  and 4 BARS, which plays and shows only the first four bars and hides the bar 5–8 indicators and page.
+  Bars 5–8 stay saved and come back in 8 BARS.
+  **SEQUENCE FOLLOW** is in the same menu. **AUTO** follows playback in 8 BARS and keeps the selected bar in 4 BARS.
+  **ON** follows playback in either mode. Select a bar to pin it, then select it again to resume following.
+  **OFF** keeps the edit bar where you select it. When following, holding a step key or touching a step keeps the
+  edit page in place until release. Playback and the playhead keep moving.
 - **POLYMETER** from tristantinus's EMBER16, ported with the author's permission: each track can loop its own steps
   at its own rate. In TRACK MENU › SEQUENCE, hold SHIFT for RESET (knob 4: FREE, PATTERN, 1/2/4/8/16 BARS), RATE
   (knob 5: 1/32 to 1/4, with triplets) and LENGTH (knob 6). Hold a step and press another to set the loop. SHIFT +

@@ -42,6 +42,7 @@ void InputRouter::trace(const char* fmt, ...) const
 void InputRouter::setOptions(const SurfaceOptions& o)
 {
     options_ = o;
+    steps_.setSequenceFollow(o.sequenceFollow);
     perf_.setFeel(o.feel);
     perf_.setPressureFeel(o.pressureFeel);
     perf_.setPreCountBars(o.preCountBars);
