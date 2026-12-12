@@ -66,10 +66,10 @@ void endHead(Head& h) noexcept;
 // Starts (or shortens) a linear fade to zero over `frames` frames.
 void fadeHead(Head& h, int frames) noexcept;
 
-// Borrow a contiguous, unmodified span of the sample for a stretch input pull.
-// Advances the head on success. The pointers are valid while the head owns the
-// buffer. On failure leave the head unchanged for normal block rendering.
-bool borrowHeadFrames(Head& h, const float* out[2], int n) noexcept;
+// Read a whole-frame stretch input span and advance only the lookahead cursor. Float spans point into the retained sample.
+// Packed spans use the caller's two n-frame conversion buffers. Mono shares one span between both channels.
+// On failure leave the cursor unchanged for normal block rendering.
+bool readHeadSpan(const Head& h, Fixed& cursor, const float* out[2], int n, float* const converted[2]) noexcept;
 
 // Renders n ≤ 64 frames of `h` (pre-gain) into out[0], out[1] (mono buffers are copied to out[1]); frames after the
 // region end are zero. `scratch` (2 × 64 floats) holds the seam's second read. Does not apply the gain.

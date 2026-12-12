@@ -61,59 +61,60 @@ TEST_CASE("stretch voice: direct pulls respect the sample region and seam", "[st
     const std::vector<float> left(1024, 0.5f), right(1024, -0.25f);
     const TestBuffer mono(left), stereo(left, right);
     const float* src[2] {};
+    float leftScratch[641], rightScratch[641];
+    float* converted[2] = {leftScratch, rightScratch};
     for (const TestBuffer* buf : {&mono, &stereo})
     {
         Head h;
         beginHead(h, buf->get(), Region {32, 96, 640, true, false}, kernels::kOne, InterpolatorKind::Hermite4);
-        const auto at = h.d;
-        CHECK_FALSE(borrowHeadFrames(h, src, 577)); // one frame into the 64-frame seam
-        CHECK(h.d == at);
-        REQUIRE(borrowHeadFrames(h, src, 576));
+        Fixed cursor = h.d;
+        CHECK_FALSE(readHeadSpan(h, cursor, src, 577, converted)); // one frame into the 64-frame seam
+        CHECK(cursor == h.d);
+        REQUIRE(readHeadSpan(h, cursor, src, 576, converted));
         CHECK(src[0] == buf->channel(0) + 32);
         CHECK(src[1] == buf->channel(1) + 32);
-        CHECK(h.position() == 608);
-        CHECK_FALSE(borrowHeadFrames(h, src, 1));
-        CHECK(h.position() == 608);
+        CHECK(cursor == 608 * kernels::kOne);
+        CHECK_FALSE(readHeadSpan(h, cursor, src, 1, converted));
+        CHECK(cursor == 608 * kernels::kOne);
+        CHECK(h.position() == 32); // the audible head never moved
         endHead(h);
 
         beginHead(h, buf->get(), Region {32, 32, 640}, kernels::kOne, InterpolatorKind::Hermite4);
-        CHECK_FALSE(borrowHeadFrames(h, src, 641));
-        REQUIRE(borrowHeadFrames(h, src, 640));
-        CHECK(h.finished);
-        CHECK_FALSE(borrowHeadFrames(h, src, 1));
+        cursor = h.d;
+        CHECK_FALSE(readHeadSpan(h, cursor, src, 641, converted));
+        REQUIRE(readHeadSpan(h, cursor, src, 640, converted));
+        CHECK(cursor == h.stopD);
+        CHECK_FALSE(readHeadSpan(h, cursor, src, 1, converted));
+        CHECK_FALSE(h.finished);
         endHead(h);
         CHECK(buf->refs() == 0);
     }
 }
 
-TEST_CASE("stretch voice: non-copy reads leave the head for the regular renderer", "[stretch][voice]")
+TEST_CASE("stretch voice: unsupported spans leave the cursor for the regular renderer", "[stretch][voice]")
 {
     using namespace engine::voice;
     const TestBuffer buf(std::vector<float>(512, 0.25f));
     const float* src[2] {};
-    auto check = [&](const dsp::SampleBuffer* sample, bool reverse, Fixed step, Fixed offset, InterpolatorKind kind)
+    float left[64], right[64];
+    float* converted[2] = {left, right};
+    auto check = [&](Region region, Fixed step, Fixed offset, InterpolatorKind kind)
     {
         Head h;
-        beginHead(h, sample, Region {0, 0, 512, false, reverse}, step, kind);
-        h.d += offset;
-        const auto at = h.d;
-        CHECK_FALSE(borrowHeadFrames(h, src, 64));
-        CHECK(h.d == at);
+        beginHead(h, buf.get(), region, step, kind);
+        Fixed cursor = h.d + offset;
+        CHECK_FALSE(readHeadSpan(h, cursor, src, 64, converted));
+        CHECK(cursor == h.d + offset);
         CHECK_FALSE(h.finished);
         endHead(h);
     };
     const auto one = kernels::kOne;
-    check(buf.get(), true, one, 0, InterpolatorKind::Hermite4);
-    check(buf.get(), false, one / 2, 0, InterpolatorKind::Hermite4);
-    check(buf.get(), false, one, one / 2, InterpolatorKind::Hermite4);
-    check(buf.get(), false, one, 0, InterpolatorKind::Sinc16);
-    for (auto format : {dsp::SampleFormat::Int16, dsp::SampleFormat::Int24})
-    {
-        std::unique_ptr<dsp::SampleBuffer, dsp::SampleBufferDeleter> packed(
-            dsp::allocateSampleBuffer(512, 2, kRate, format));
-        REQUIRE(packed);
-        check(packed.get(), false, one, 0, InterpolatorKind::Hermite4);
-    }
+    const Region forward {0, 0, 512};
+    check({0, 0, 512, false, true}, one, 0, InterpolatorKind::Hermite4);
+    check({0, 511, 512, true, false}, one, 0, InterpolatorKind::Hermite4);
+    check(forward, one / 2, 0, InterpolatorKind::Hermite4);
+    check(forward, one, one / 2, InterpolatorKind::Hermite4);
+    check(forward, one, 0, InterpolatorKind::Sinc16);
 }
 
 TEST_CASE("stretch voice: RESAMPLE plays at project / sample BPM and ignores PITCH", "[stretch][voice]")

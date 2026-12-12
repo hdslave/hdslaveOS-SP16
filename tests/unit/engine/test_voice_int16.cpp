@@ -5,6 +5,7 @@
 #include "VoiceHarness.h"
 
 #include "engine/voice/VoiceHead.h"
+#include "engine/voice/stretch/StretcherBank.h"
 
 #include <catch_amalgamated.hpp>
 
@@ -132,6 +133,52 @@ TEST_CASE("voice.int16: a 16- or 24-bit sample plays bit for bit as its float co
             CHECK(sameBits(a.tailR, b.tailR));
         }
         CHECK(pair.packed->refs.load() == 0); // every head released its reference
+    }
+}
+
+TEST_CASE("stretch voice: float and packed pulls match the block reader through loops and retriggers",
+          "[stretch][voice][int16][int24]")
+{
+    using engine::voice::StretchMode;
+    const auto format = GENERATE(dsp::SampleFormat::Int16, dsp::SampleFormat::Int24);
+    const auto mode = GENERATE(StretchMode::MasterTempo, StretchMode::TwoBand);
+    for (int channels : {1, 2})
+    {
+        CAPTURE(format, mode, channels);
+        const Pair pair(5000, channels, 715u, format);
+        auto render = [&](const SampleBuffer* sample, InterpolatorKind kind)
+        {
+            engine::voice::stretch::StretcherBank bank;
+            bank.prepare(kRate, kBlockFrames);
+            TrackVoice v;
+            v.prepare(kRate, kBlockFrames);
+            v.attachStretch(&bank, 0);
+            v.setSample(sample);
+            v.setQuality(kind);
+            auto params = playback(3, 4611, true, 137, false, 300.0f);
+            params.stretch = mode;
+            auto audio = run(v, 224, [&](int block) {
+                bank.beginBlock({});
+                v.setTempo(block < 64 ? 96.0 : 240.0, 120.0f);
+                if (block == 0 || block == 117)
+                    v.start(params, 0.0f, block == 0 ? 0 : 17, 1.0f);
+            });
+            CHECK(v.stretching());
+            return audio;
+        };
+        // At unity input step the linear reader returns the exact sample and always takes the block path.
+        const auto reference = render(pair.float32.get(), InterpolatorKind::Linear);
+        CHECK(std::any_of(reference.mainL.begin(), reference.mainL.end(), [](float x) { return std::abs(x) > 0.1f; }));
+        CHECK(std::any_of(reference.tailL.begin(), reference.tailL.end(), [](float x) { return x != 0.0f; }));
+        for (auto* sample : {pair.float32.get(), pair.packed.get()})
+        {
+            const auto out = render(sample, InterpolatorKind::Hermite4);
+            CHECK(sameBits(reference.mainL, out.mainL));
+            CHECK(sameBits(reference.mainR, out.mainR));
+            CHECK(sameBits(reference.tailL, out.tailL));
+            CHECK(sameBits(reference.tailR, out.tailR));
+            CHECK(sample->refs.load() == 0);
+        }
     }
 }
 

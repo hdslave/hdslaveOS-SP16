@@ -26,6 +26,7 @@
 //   engine_16_master_tempo     16 MASTER TEMPO voices (the stretcher's worst case; the governor holds new notes)
 //   engine_16_two_band         the same 16 tracks using TWO BAND
 //   engine_16_retrigger_*      repeated bass pad launches, one callback per timing sample
+//   engine_16_packed_*         16-bit stereo loops at double tempo, one callback per timing sample
 //   engine_16_chord_*          sustained chord from 120 to 96 BPM, one callback per timing sample
 //   engine_16_grain            16 TIME STRETCH GRAIN voices at the default knobs (a voice = (this − empty) / 16)
 //   engine_16_grain_dense      the same with every grain busy: SIZE and DENSITY at 127, SPREAD 127 (no grain reads
@@ -747,7 +748,7 @@ BENCH(engine_16_voices_forkjoin, 111000)
 
 namespace
 {
-enum class StretchLoad { Sine, Retrigger, Chord };
+enum class StretchLoad { Sine, Retrigger, Chord, Packed };
 
 dsp::SampleBuffer* sustainedChord()
 {
@@ -770,11 +771,20 @@ void stretchVoices(bench::State& state, int mode, StretchLoad load = StretchLoad
     auto e = std::make_unique<Engine>();
     e->prepare(engine::EngineConfig {});
     const bool retrigger = load == StretchLoad::Retrigger;
-    auto* buf = load == StretchLoad::Chord ? sustainedChord() : stereoSine(retrigger ? 0.00784f : 0.031f);
+    const bool packed = load == StretchLoad::Packed;
+    dsp::SampleBuffer* buf;
+    if (packed)
+        buf = stereoSine16();
+    else if (load == StretchLoad::Chord)
+        buf = sustainedChord();
+    else
+        buf = stereoSine(retrigger ? 0.00784f : 0.031f);
     Io io;
     {
         engine::bridge::EngineBridge b(*e);
-        if (load == StretchLoad::Chord)
+        if (packed)
+            voices(*e, b, buf, mode, io, 0.0f, 240.0f);
+        else if (load == StretchLoad::Chord)
             voices(*e, b, buf, mode, io, 0.0f, 96.0f);
         else
             voices(*e, b, buf, mode, io);
@@ -797,6 +807,8 @@ BENCH(engine_16_master_tempo, 400000) { stretchVoices(state, 2); }
 BENCH(engine_16_two_band, 400000) { stretchVoices(state, 5); }
 BENCH(engine_16_retrigger_master_tempo, 400000) { stretchVoices(state, 2, StretchLoad::Retrigger); }
 BENCH(engine_16_retrigger_two_band, 400000) { stretchVoices(state, 5, StretchLoad::Retrigger); }
+BENCH(engine_16_packed_master_tempo, 400000) { stretchVoices(state, 2, StretchLoad::Packed); }
+BENCH(engine_16_packed_two_band, 400000) { stretchVoices(state, 5, StretchLoad::Packed); }
 BENCH(engine_16_chord_master_tempo, 400000) { stretchVoices(state, 2, StretchLoad::Chord); }
 BENCH(engine_16_chord_two_band, 400000) { stretchVoices(state, 5, StretchLoad::Chord); }
 

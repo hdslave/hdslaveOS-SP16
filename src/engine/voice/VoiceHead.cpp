@@ -232,22 +232,39 @@ void fadeHead(Head& h, int frames) noexcept
     h.delta = h.gain / static_cast<float>(frames);
 }
 
-bool borrowHeadFrames(Head& h, const float* out[2], int n) noexcept
+bool readHeadSpan(const Head& h, Fixed& cursor, const float* out[2], int n, float* const converted[2]) noexcept
 {
-    // Match readFrames' whole-frame copy path. Keep interpolation, format
-    // conversion, reverse playback, loop seams and zero padding in renderHead.
-    if (n <= 0 || ! h.active || h.finished || ! h.buf || h.dir != 1 || h.step != kOne || h.d < 0 ||
-        static_cast<std::uint32_t>(h.d) != 0 || h.interp != InterpolatorKind::Hermite4 ||
-        h.buf->format != dsp::SampleFormat::Float32)
+    // Match readFrames' whole-frame copy path. Keep interpolation, reverse playback,
+    // loop seams and zero padding in renderHead.
+    if (h.dir != 1 || n <= 0 || ! h.active || h.finished || ! h.buf || h.step != kOne || cursor < 0 ||
+        static_cast<std::uint32_t>(cursor) != 0 || h.interp != InterpolatorKind::Hermite4)
+        return false;
+    // A one-frame loop wraps without a crossfade. Leave its wrap to renderHead too.
+    if (h.loop && h.xfade == 0)
         return false;
     const Fixed limit = h.loop ? h.loopEndD - h.xfade : h.stopD;
-    if (limit - h.d < n * kOne)
+    if (limit - cursor < n * kOne)
         return false;
 
-    const auto start = kernels::indexOf(h.d);
-    out[0] = h.buf->floats(0) + start;
-    out[1] = channelsOf(h) == 2 ? h.buf->floats(1) + start : out[0];
-    skipHead(h, n);
+    const auto start = kernels::indexOf(cursor);
+    if (h.buf->format == dsp::SampleFormat::Float32)
+    {
+        out[0] = h.buf->floats(0) + start;
+        out[1] = channelsOf(h) == 2 ? h.buf->floats(1) + start : out[0];
+    }
+    else
+    {
+        // Convert the entire pull once, including pulls spanning multiple output blocks.
+        dsp::readFrames(*h.buf, 0, start, n, converted[0]);
+        out[0] = converted[0];
+        out[1] = out[0];
+        if (channelsOf(h) == 2)
+        {
+            dsp::readFrames(*h.buf, 1, start, n, converted[1]);
+            out[1] = converted[1];
+        }
+    }
+    cursor += n * kOne;
     return true;
 }
 
