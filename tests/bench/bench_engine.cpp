@@ -23,6 +23,7 @@
 //   engine_16_voices_forkjoin  the same with the dsp helper rendering tracks 9–16 (the parallel gain, or the overhead)
 //   engine_16_master_tempo     16 MASTER TEMPO voices (the stretcher's worst case; the governor holds new notes)
 //   engine_16_two_band         the same 16 tracks using TWO BAND
+//   engine_16_retrigger_*      repeated bass pad launches, one callback per timing sample
 //   engine_16_grain            16 TIME STRETCH GRAIN voices at the default knobs (a voice = (this − empty) / 16)
 //   engine_16_grain_dense      the same with every grain busy: SIZE and DENSITY at 127, SPREAD 127 (no grain reads
 //                              at the sample's own rate, so none takes the copy path), SPRAY 64
@@ -239,14 +240,14 @@ struct Io
 
 base::Scope trackScope(int t) { return base::Scope::ofTrack(base::SceneIndex {0}, base::TrackIndex {t}); }
 
-dsp::SampleBuffer* stereoSine()
+dsp::SampleBuffer* stereoSine(float radiansPerFrame = 0.031f)
 {
     auto* b = dsp::allocateSampleBuffer(44100, 2, 44100.0);
     for (int c = 0; c < 2; ++c)
     {
         float* x = dsp::writableChannel(b, c);
         for (int i = 0; i < 44100; ++i)
-            x[i] = 0.3f * std::sin(0.031f * static_cast<float>(i) + static_cast<float>(c));
+            x[i] = 0.3f * std::sin(radiansPerFrame * static_cast<float>(i) + static_cast<float>(c));
     }
     return b;
 }
@@ -265,6 +266,18 @@ dsp::SampleBuffer* stereoSine16()
     return b;
 }
 
+void postPads(engine::bridge::EngineBridge& b)
+{
+    for (int t = 0; t < base::kTracks; ++t)
+    {
+        engine::notes::LiveNote n;
+        n.pad = static_cast<std::int8_t>(t);
+        n.track = static_cast<std::uint8_t>(t);
+        n.velocity = 100;
+        b.postNote(n);
+    }
+}
+
 // 16 looping voices, started from the pads, the transport running.
 void voices(Engine& e, engine::bridge::EngineBridge& b, const dsp::SampleBuffer* buf, int stretch, Io& io,
             bool unity = false)
@@ -279,14 +292,7 @@ void voices(Engine& e, engine::bridge::EngineBridge& b, const dsp::SampleBuffer*
     b.setParam(ParamId::ProjectTempo, base::Scope::project(), unity ? 120.0f : 100.0f);
     b.transport(engine::TransportCmd::Play);
     e.process(io.io);
-    for (int t = 0; t < base::kTracks; ++t)
-    {
-        engine::notes::LiveNote n;
-        n.pad = static_cast<std::int8_t>(t);
-        n.track = static_cast<std::uint8_t>(t);
-        n.velocity = 100;
-        b.postNote(n);
-    }
+    postPads(b);
     for (int i = 0; i < 64; ++i) // every voice started (the priming budget is 2 per block)
         e.process(io.io);
 }
@@ -726,16 +732,21 @@ BENCH(engine_16_voices_forkjoin, 111000)
 
 namespace
 {
-void stretchVoices(bench::State& state, int mode)
+void stretchVoices(bench::State& state, int mode, bool retrigger = false)
 {
     auto e = std::make_unique<Engine>();
     e->prepare(engine::EngineConfig {});
-    auto* buf = stereoSine();
+    auto* buf = retrigger ? stereoSine(0.00784f) : stereoSine();
     Io io;
     {
         engine::bridge::EngineBridge b(*e);
         voices(*e, b, buf, mode, io);
+        if (retrigger)
+            state.disableBatching();
+        unsigned block = 0;
         state.run([&] {
+            if (retrigger && block++ % 32 == 0)
+                postPads(b);
             e->process(io.io);
             bench::doNotOptimize(io.bufs[0][3]);
         });
@@ -747,6 +758,8 @@ void stretchVoices(bench::State& state, int mode)
 
 BENCH(engine_16_master_tempo, 400000) { stretchVoices(state, 2); }
 BENCH(engine_16_two_band, 400000) { stretchVoices(state, 5); }
+BENCH(engine_16_retrigger_master_tempo, 400000) { stretchVoices(state, 2, true); }
+BENCH(engine_16_retrigger_two_band, 400000) { stretchVoices(state, 5, true); }
 
 // The same at time ratio 1, pitch 0 (project tempo = sample tempo): WSOLA skips its search.
 BENCH(engine_16_master_tempo_unity, 400000)

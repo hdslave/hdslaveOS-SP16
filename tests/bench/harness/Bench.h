@@ -57,6 +57,9 @@ public:
     {
     }
 
+    // Keep individual callback spikes visible in p95 without changing smoke mode's sample count.
+    void disableBatching() noexcept { targetBatchNs_ = 0.0; }
+
     template <typename Body> void run(Body&& body)
     {
         const std::uint64_t warm = nowNs();

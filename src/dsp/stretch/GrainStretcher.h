@@ -66,6 +66,8 @@ public:
 
 protected:
     virtual Geometry geometryFor(int tier, double sampleRate) const noexcept = 0;
+    // Active right-hand padding, bounded by the geometry reserved in prepare().
+    virtual int inputPadding() const noexcept { return geo_.search; }
     virtual void allocateCore(int channels) = 0; // after prepare() sized the common buffers (message thread)
     virtual void resetCore() noexcept = 0;       // geometry() is the new tier's
     // One grain: the nominal analysis start `anaStart` (core frames, may be negative), `anaHop` core frames after the
@@ -75,10 +77,16 @@ protected:
 
     // Core frames [start, start + n) of channel c into dst (zeros before the first frame); start ≥ the oldest kept.
     void readCore(int c, std::int64_t start, int n, float* dst) const noexcept;
+    // Sparse probes inside the same retained, written interval as readCore().
+    float coreSample(int c, std::int64_t pos) const noexcept
+    {
+        return core_[static_cast<std::size_t>(c)][static_cast<std::size_t>(pos & coreMask_)];
+    }
     float* acc(int c) noexcept { return acc_[static_cast<std::size_t>(c)].data(); }
     int channels() const noexcept { return channels_; }
     double sampleRate() const noexcept { return sampleRate_; }
     double coreRatio() const noexcept { return ratio_; }
+    double analysisFraction() const noexcept { return static_cast<std::uint32_t>(anaPos_) / 4294967296.0; }
     bool firstGrain() const noexcept { return grains_ == firstGrainIndex_; }
     bool referencePaths() const noexcept { return reference_; }
     std::uint64_t grainIndex() const noexcept { return grains_ - firstGrainIndex_; } // since reset()

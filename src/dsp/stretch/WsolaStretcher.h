@@ -3,6 +3,9 @@
 // by δ ∈ [−Δ, Δ] to where its first half best matches the natural continuation of the previous grain (normalised
 // cross-correlation of the mid signal L + R; the same δ for both channels, so the stereo image is kept). The search is
 // coarse on a 2× decimated mid signal (step 4 frames), then refined at full resolution around the best candidate.
+// Low, smooth tones use a second search over up to six hops with a full-rate waveform check. When the mid
+// cancels, use one channel for the search. At sharp attacks, keep the overlapping grains on the
+// same attack position instead of searching for separate offsets. This can shift a grain beyond the search radius.
 //   tier 0   Δ = W/4 (≈ 5.8 ms at 44.1 kHz: periods down to ≈ 86 Hz align), coarse step 4
 //   tier 1   Δ = W/8, coarse step 8 ("cheaper")
 // Cost per grain: about (2Δ/step)·W/4 + (2·step)·W/2 multiply-adds in kernels::dotRun (base::simd, four candidates'
@@ -49,18 +52,26 @@ public:
 
 protected:
     Geometry geometryFor(int tier, double sampleRate) const noexcept override;
+    int inputPadding() const noexcept override;
     void allocateCore(int channels) override;
     void resetCore() noexcept override;
     void synthesise(std::int64_t anaStart, int anaHop) noexcept override;
 
 private:
+    static constexpr int kAttackTile = 128;
     static constexpr int stepFor(int tier) noexcept { return tier <= 0 ? 4 : 8; }
+    static int searchRadius(int hop, int tier) noexcept { return tier <= 0 ? hop / 2 : hop / 4; }
     int coarseStep() const noexcept { return stepFor(quality()); }
+    void scanAttacks(std::int64_t center, int hop, int radius) noexcept;
+    bool matchBass(std::int64_t nominal, bool single, float energy, std::int64_t& actual, int& stepSize) noexcept;
     void readMid(std::int64_t start, int n, float* mid) noexcept;
 
     std::vector<float> win_, frame_, tmp_;
     std::vector<float> region_, tmpl_, regionD_, tmplD_, corr_;
     std::vector<double> energy_, energyD_;
     std::int64_t prevActual_ = 0;
+    std::int64_t scanned_ = 0, attack_ = -1, outputAttack_ = 0;
+    std::int64_t previousAttack_ = -1, previousOutput_ = 0;
+    float prevEdge_ = 0, olderEdge_ = 0, attackPeak_ = 0;
 };
 } // namespace dsp::stretch

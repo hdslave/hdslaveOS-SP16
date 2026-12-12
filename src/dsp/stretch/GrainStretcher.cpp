@@ -109,7 +109,7 @@ int GrainStretcher::framesNeeded(int outFrames) const noexcept
         return 0;
     const std::int64_t grains = warm_ + (need + geo_.hop - 1) / geo_.hop;
     const std::int64_t lastStart = floorOf(anaPos_ + (grains - 1) * anaHop_);
-    const std::int64_t coreNeed = lastStart + geo_.window + geo_.search - coreWritten_;
+    const std::int64_t coreNeed = lastStart + geo_.window + inputPadding() - coreWritten_;
     if (coreNeed <= 0)
         return 0;
     const std::int64_t last = floorOf(rpos_ + (coreNeed - 1) * step_);
@@ -136,7 +136,7 @@ int GrainStretcher::process(const float* const* in, int inFrames, float* const* 
     const int target = outFrames > 0 ? outFrames + ahead() : 0;
     while (fifoLevel() < target)
     {
-        if (floorOf(anaPos_) + geo_.window + geo_.search > coreWritten_)
+        if (floorOf(anaPos_) + geo_.window + inputPadding() > coreWritten_)
             break;
         emitGrain();
     }
