@@ -136,10 +136,11 @@ void Sequencer::setGenerative(int scene, int track, const GenSpec& spec) noexcep
         genVoice_[s] = static_cast<std::uint16_t>(genVoice_[s] & static_cast<std::uint16_t>(~bit));
 }
 
-bool Sequencer::generateStep(StepCell& cell, const GenSpec& spec, bool stored, int phase, int span,
-                             GenClock clock) const noexcept
+bool Sequencer::generateStep(StepCell& cell, const GenSpec& spec, bool stored, int phase, int span, GenClock clock,
+                             int track) noexcept
 {
-    const auto d = decide(spec, stored, phase, span, clock, seed_, starts_);
+    const auto d =
+        decide(spec, stored, phase, span, clock, seed_, starts_, &randomHalf_[static_cast<std::size_t>(track)]);
     if (d.bare || (d.hit && spec.route != 1 && cell.kind == notes::NoteKind::LockOnly))
     {
         cell.kind = notes::NoteKind::On;
@@ -193,8 +194,11 @@ void Sequencer::setSwing(int percent) noexcept
 
 void Sequencer::setTrackOffset(int scene, int track, int offset48) noexcept
 {
-    trackOffset_[static_cast<std::size_t>(scene & kSceneMask)][static_cast<std::size_t>(track & kTrackMask)] =
-        static_cast<std::int8_t>(std::clamp(offset48, -kMaxOffset, kMaxOffset));
+    const auto s = static_cast<std::size_t>(scene & kSceneMask);
+    const auto t = static_cast<std::size_t>(track & kTrackMask);
+    trackOffset_[s][t] = static_cast<std::int8_t>(std::clamp(offset48, -kMaxOffset, kMaxOffset));
+    const unsigned bit = 1u << t;
+    offsetTracks_[s] = static_cast<std::uint16_t>(offset48 != 0 ? offsetTracks_[s] | bit : offsetTracks_[s] & ~bit);
 }
 
 void Sequencer::setGateSteps(int scene, int track, float steps) noexcept
@@ -571,21 +575,34 @@ void Sequencer::emit(const Where& w, double a, double b, bool current, notes::No
     const bool carry = decidedValid_ && w.scene == decidedScene_ && w.pattern == decidedPattern_ &&
                        std::fabs(a - decidedEnd_) < kEpsPpq;
     std::array<double, kTracks> shift {};
-    segMoved_ = 0;
-    for (int t = 0; t < kTracks; ++t)
+    // An unshifted track normally ends at b. Only carry individual end points while SHIFT is active
+    // or until playback catches up with points sounded early before the shift was removed.
+    const unsigned previous = carry ? aheadTracks_ : 0;
+    unsigned ahead = 0, movedTracks = 0;
+    for (unsigned pending = earlyTracks_ | previous; pending != 0; pending &= pending - 1)
     {
+        const int t = std::countr_zero(pending);
         const auto i = static_cast<std::size_t>(t);
-        shift[i] = anyEarly_ ? shiftOf(w, t) : 0.0;
-        segFrom_[i] = a - shift[i];
-        if (carry && decidedSrc_[i] == src_[i] && std::fabs(decided_[i] - segFrom_[i]) > kEpsPpq)
+        const auto bit = 1u << t;
+        shift[i] = shiftOf(w, t);
+        const double from = a - shift[i];
+        const double last = (previous & bit) != 0 ? decided_[i] : decidedEnd_;
+        const bool moved = carry && decidedSrc_[i] == src_[i] && std::fabs(last - from) > kEpsPpq;
+        if (moved)
         {
-            segFrom_[i] = decided_[i]; // the SHIFT moved since
-            segMoved_ = static_cast<std::uint16_t>(segMoved_ | 1u << t);
+            segFrom_[i] = last;
+            movedTracks |= bit;
         }
+        decided_[i] = std::max(moved ? last : from, b - shift[i]);
+        if (decided_[i] > b)
+            ahead |= bit;
     }
+    aheadTracks_ = static_cast<std::uint16_t>(ahead);
+    segMoved_ = static_cast<std::uint16_t>(movedTracks);
+    decidedSrc_ = src_;
     // Grid steps that can land in [lo, hi): a step fires less than 1 step early (offset −47/48) and less than swing +
     // 1 step late.
-    const double early = anyEarly_ ? kStepPpq : 0.0; // MIDI FX SHIFT: up to one more step early
+    const double early = earlyTracks_ != 0 ? kStepPpq : 0.0; // MIDI FX SHIFT: up to one more step early
     int nLo = static_cast<int>(base::ceilExact((lo - w.start - swing_ - kStepPpq) / kStepPpq));
     int nHi = static_cast<int>(base::ceilExact((scanHi - w.start + kStepPpq + early) / kStepPpq)); // exclusive
     const int nMin = w.first ? 0 : -len; // nothing fires before the run's first pass; else the previous pass's tail
@@ -600,6 +617,7 @@ void Sequencer::emit(const Where& w, double a, double b, bool current, notes::No
     const auto& offsets = trackOffset_[static_cast<std::size_t>(w.scene)];
     const auto& gates = gate_[static_cast<std::size_t>(w.scene)];
 
+    const unsigned displaced = pd->stepOffsetTracks | offsetTracks_[static_cast<std::size_t>(w.scene)] | movedTracks;
     for (int n = nLo; mainTracks != 0 && n < nHi; ++n)
     {
         const int s = wrapStep(n, len);
@@ -608,6 +626,14 @@ void Sequencer::emit(const Where& w, double a, double b, bool current, notes::No
             continue;
         const double gridAt = w.start + n * kStepPpq;
         const double grid = gridAt + ((s & 1) != 0 ? swing_ : 0.0);
+        // GENERATE can voice every track on every row. Only offsets and moving shifts can
+        // bring an older point into this block. A steady negative SHIFT can pull a future point in.
+        if (grid < lo)
+            tracks &= displaced;
+        else if (grid >= scanHi)
+            tracks &= displaced | earlyTracks_;
+        if (tracks == 0)
+            continue;
         const auto& row = pd->cells[static_cast<std::size_t>(s)];
         const long long pass = current ? w.pass + floorDiv(static_cast<long long>(n), len) : 0;
         auto* suppress = ! current ? nullptr
@@ -637,7 +663,7 @@ void Sequencer::emit(const Where& w, double a, double b, bool current, notes::No
             // Only evaluate the rhythm for a point in this block or an upcoming zero-velocity fade.
             const auto& spec = generative(w.scene, t);
             const bool play =
-                spec.enabled ? generateStep(c, spec, stored, s, len, GenClock::at(gridAt - w.runStart)) : stored;
+                spec.enabled ? generateStep(c, spec, stored, s, len, GenClock::at(gridAt - w.runStart), t) : stored;
             const bool zeroVelocity = c.kind == notes::NoteKind::On && c.zeroVelocity();
             if ((! stored && ! play) || (future && ! zeroVelocity))
                 continue;
@@ -707,12 +733,6 @@ void Sequencer::emit(const Where& w, double a, double b, bool current, notes::No
     }
     if ((ownTracks | sources) != 0)
         emitOwn(w, *pd, sources, a, b, current, router, frameEnd); // POLYMETER, FOLLOW ACTIONS' track sources
-    for (int t = 0; t < kTracks; ++t)
-    {
-        const auto i = static_cast<std::size_t>(t);
-        decided_[i] = std::max(segFrom_[i], b - shift[i]);
-        decidedSrc_[i] = src_[i];
-    }
     decidedEnd_ = b;
     decidedScene_ = w.scene;
     decidedPattern_ = w.pattern;
@@ -883,6 +903,7 @@ void Sequencer::exchangeTracks(int scene, int a, int b, bool live) noexcept
         return;
     const auto i = static_cast<std::size_t>(a), j = static_cast<std::size_t>(b);
     std::swap(trackOffset_[s][i], trackOffset_[s][j]);
+    offsetTracks_[s] = exchangeBits(offsetTracks_[s], a, b);
     std::swap(gate_[s][i], gate_[s][j]);
     std::swap(condition_[s][i], condition_[s][j]);
     std::swap(prob_[s][i], prob_[s][j]);
@@ -893,6 +914,7 @@ void Sequencer::exchangeTracks(int scene, int a, int b, bool live) noexcept
     std::swap(suppress_[i], suppress_[j]);
     std::swap(suppressNext_[i], suppressNext_[j]);
     std::swap(ownSuppress_[i], ownSuppress_[j]);
+    aheadTracks_ = exchangeBits(aheadTracks_, a, b);
     std::swap(decided_[i], decided_[j]); // what SHIFT took of the steps goes with them
     ownFirst_ = exchangeBits(ownFirst_, a, b);
     if (srcScene_ == static_cast<int>(s)) // FOLLOW ACTIONS: the steps each track plays move with it

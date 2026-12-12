@@ -136,6 +136,7 @@ int writeGenerative(edit::CommandBus& bus, TrackPattern at, const engine::seq::G
     model::Pattern next = now;
     base::StepMask clear;
     int changed = 0;
+    engine::seq::RandomHalf half;
     for (int phase = 0; phase < loop.length; ++phase)
     {
         const int s = loop.start + phase;
@@ -143,7 +144,8 @@ int writeGenerative(edit::CommandBus& bus, TrackPattern at, const engine::seq::G
             continue;
         auto& c = next.cells[track][static_cast<std::size_t>(s)];
         const bool stored = ! c.empty();
-        const auto d = engine::seq::decide(spec, stored, phase, loop.length, cycle.advance(phase), pos.seed, pos.starts);
+        const auto d =
+            engine::seq::decide(spec, stored, phase, loop.length, cycle.advance(phase), pos.seed, pos.starts, &half);
         if (! d.play)
         {
             if (c.empty())

@@ -13,6 +13,8 @@
 //   sequencer_generate         16 RANDOM HALF tracks with clocked modulation on the fast grids
 //   sequencer_generate_main    16 RANDOM HALF tracks on the shared grid
 //   sequencer_generate_euclid  16 EUCLID HALF tracks on the shared grid
+//   sequencer_shift_one        EUCLID with MIDI FX SHIFT on one track
+//   sequencer_shift_all        EUCLID with MIDI FX SHIFT on every track
 //   sequencer_conditions       the same grids with different pass conditions on all tracks
 //   sequencer_frozen_passes    conditions counting the original one-bar passes after FREEZE TO PATTERN
 //   engine_mod_envelopes       16 retriggering attack, hold and decay envelopes routed to cutoff
@@ -142,7 +144,7 @@ constexpr int N = engine::kBlockFrames;
 enum class Conditions { Off, Pattern, Frozen };
 
 void sequencerBench(bench::State& state, bool polymeter, bool zeroLocks = false, int genCell = -1,
-                    Conditions conditions = Conditions::Off)
+                    Conditions conditions = Conditions::Off, int shiftedTracks = 0)
 {
     const bool generate = genCell >= 0;
     model::Pattern pattern;
@@ -195,6 +197,8 @@ void sequencerBench(bench::State& state, bool polymeter, bool zeroLocks = false,
             sequencer->setGenerative(0, t, g);
         }
     }
+    for (int t = 0; t < shiftedTracks; ++t)
+        sequencer->setEarlyShift(t, -0.5);
     router->prepare();
     engine::BlockContext ctx {};
     ctx.playing = ctx.startedThisBlock = true;
@@ -372,6 +376,16 @@ BENCH(sequencer_generate_main, 18000)
 BENCH(sequencer_generate_euclid, 18000)
 {
     sequencerBench(state, false, false, model::kGenCellEuclid);
+}
+
+BENCH(sequencer_shift_one, 18000)
+{
+    sequencerBench(state, false, false, model::kGenCellEuclid, Conditions::Off, 1);
+}
+
+BENCH(sequencer_shift_all, 18000)
+{
+    sequencerBench(state, false, false, model::kGenCellEuclid, Conditions::Off, base::kTracks);
 }
 
 BENCH(sequencer_conditions, 18000)

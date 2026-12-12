@@ -4,6 +4,7 @@
 #include "app/UiRouter.h"
 #include "app/views/track/TrackShared.h"
 #include "edit/CommandBus.h"
+#include "engine/seq/Generative.h"
 #include "gui/core/Shell.h"
 #include "gui/screens/Screens.h"
 #include "gui/screens/sequence/GenerateView.h"
@@ -70,6 +71,79 @@ TEST_CASE_METHOD(GenerateArea, "GENERATE writes only the played bars and undoes 
     CHECK(pat == before);
     REQUIRE(bus.undo());
     CHECK(pat.loops.rate[0] == model::TrackRate::Sixteenth);
+}
+
+TEST_CASE_METHOD(GenerateArea, "GENERATE previews and writes the same eight bars of RANDOM HALF", "[app][generative]")
+{
+    settings.set("seq.barMode", 0, 1);
+    pat.length = 128;
+    gen.cell = model::kGenCellRandom;
+    gen.part = model::GenPart::Half;
+    gen.length = 0;
+    gen.hits = 32;
+    gen.woggle = 85;
+    gen.burst = 100;
+    gen.rate = 0;
+    pat.loops.rate[0] = model::TrackRate::ThirtySecond;
+    const bool conditional = GENERATE(false, true);
+    if (conditional)
+    {
+        scene.tracks[0].seq.condition = 2; // !1ST
+        for (int i = 1; i < pat.length; i += 2)
+            pat.setLock({static_cast<std::uint8_t>(i), 0, model::LockSlot::Condition, 1.0}); // 1ST
+    }
+    const auto v = preview();
+    REQUIRE(v.loopLength == 128);
+    REQUIRE(v.output.any());
+    if (conditional)
+        CHECK(v.output.count() < v.added.count());
+    const auto steps = *static_cast<const gui::screens::SequenceView*>(router.view("sequence"));
+    const auto spec = engine::seq::specFrom(gen);
+    REQUIRE(router.command({"seq.gen.print", 0, 0, 0}));
+    const auto origin = engine::seq::GenClock::at(0, 0.125);
+    for (int i = 0; i < 128; ++i)
+    {
+        CAPTURE(i);
+        const auto s = static_cast<std::size_t>(i);
+        const auto d = engine::seq::decide(spec, false, i, 128, origin.advance(i), 0, 0);
+        // Conditions silence notes on this pass. They leave the underlying rhythm and its saved repeats intact.
+        const bool sounds = d.hit && (! conditional || i % 2 == 1);
+        CHECK(v.added[s] == d.hit);
+        CHECK(v.output[s] == sounds);
+        CHECK((steps.cells[s].kind == gui::StepKind::Full) == d.hit);
+        CHECK(pat.cells[0][s].empty() == ! d.hit);
+        if (i < v.wheelSteps)
+            CHECK(((v.partMasks[3] >> i) & 1u) == d.hit);
+        if (! d.hit)
+            continue;
+        CHECK(v.stepVel[s] == (sounds ? d.velocity : 0));
+        CHECK(pat.cells[0][s].velocity == d.velocity);
+        CHECK(v.stepBurst[s] == (sounds ? d.burst : 0));
+        const auto* lock = pat.lock(i, 0, model::LockSlot::RetriggerCount);
+        CHECK((lock ? static_cast<int>(lock->value) : 0) == d.burst);
+    }
+}
+
+TEST_CASE_METHOD(GenerateArea, "Woggle scope repeats samples but only marks each edge once", "[app][generative]")
+{
+    gen.woggle = gen.burst = 100;
+    for (int rate = 0; rate < engine::seq::kGenRates; ++rate)
+    {
+        gen.rate = rate;
+        const auto& v = preview();
+        const auto spec = engine::seq::specFrom(gen);
+        const int width = v.kTraceSamples / v.traceWindowSteps;
+        for (int i = 0; i < v.kTraceSamples; ++i)
+        {
+            CAPTURE(rate, i);
+            const auto s = static_cast<std::size_t>(i);
+            const auto sample = engine::seq::woggleAt(spec, v.effectiveLength, i / width, 0, 0);
+            CHECK(v.traceStepped[s] == sample.stepped);
+            CHECK(v.traceWoggled[s] == sample.woggled);
+            CHECK(v.traceTick[s] == (i % width == 0 && sample.clockEdge));
+            CHECK(v.traceBurst[s] == (i % width == 0 ? sample.burstRatchet : 0));
+        }
+    }
 }
 
 TEST_CASE_METHOD(GenerateArea, "GENERATE rejects step edits outside the displayed loop", "[app][generative]")
@@ -355,6 +429,36 @@ TEST_CASE_METHOD(GenerateArea, "GENERATE previews the original condition passes 
     CHECK(v.output[16]);
     pat.length = 24; // no longer a whole number of source passes
     CHECK(preview().output.none());
+}
+
+TEST_CASE_METHOD(GenerateArea, "GENERATE keeps wheel marks and reads only this step and track's locks",
+                 "[app][generative][condition]")
+{
+    using model::LockSlot;
+    gen.hits = 4;
+    gen.length = 16;
+    gen.route = model::GenRoute::Play;
+    pat.cells[0][0].trig = model::Trig::Param;
+    pat.cells[0][1].trig = model::Trig::Full; // gated rest
+    pat.cells[0][4].trig = model::Trig::Full; // rejected by probability
+    pat.setLock({0, 0, LockSlot::Volume, 64.0});
+    pat.setLock({0, 0, LockSlot::Condition, 1.0}); // 1ST
+    pat.setLock({0, 0, LockSlot::Probability, 100.0});
+    pat.setLock({0, 0, LockSlot::RetriggerCount, 5.0});
+    pat.setLock({0, 1, LockSlot::Probability, 0.0});
+    pat.setLock({0, 1, LockSlot::RetriggerCount, 9.0});
+    pat.setLock({1, 0, LockSlot::RetriggerCount, 7.0});
+    pat.setLock({4, 0, LockSlot::Probability, 0.0});
+    pat.setLock({8, 1, LockSlot::Condition, 2.0}); // !1ST on a different track
+    const auto& v = preview();
+    CHECK(v.wheelStored == 0x13);
+    CHECK(v.wheelGated == 0x02);
+    CHECK(v.wheelOut == 0x1101);
+    CHECK(v.added[0]);
+    CHECK(v.wheelBurst[0] == 5);
+    CHECK(v.wheelBurst[1] == 0);
+    CHECK(v.wheelBurst[4] == 0);
+    CHECK(v.wheelBurst[8] == 0);
 }
 
 TEST_CASE_METHOD(GenerateArea, "GENERATE applies conditions and probability before and after WRITE STEPS",

@@ -172,6 +172,7 @@ struct SequencePart
         view.genRoute = spec.route;
         view.genWoggle = spec.woggle;
         view.genBurst = spec.burst;
+        engine::seq::RandomHalf half;
         for (int phase = 0; phase < view.loopLength; ++phase)
         {
             const int s = view.loopStart + phase;
@@ -179,7 +180,8 @@ struct SequencePart
                 continue;
             auto& cell = view.cells[static_cast<std::size_t>(s)];
             const bool stored = view.programmed[static_cast<std::size_t>(s)];
-            const auto d = engine::seq::decide(spec, stored, phase, span, cycle.advance(phase), pos.seed, pos.starts);
+            const auto d =
+                engine::seq::decide(spec, stored, phase, span, cycle.advance(phase), pos.seed, pos.starts, &half);
             if (! d.play)
                 cell.kind = StepKind::Empty;
             else if (d.bare || (d.hit && spec.route != 1 && cell.kind == StepKind::Param))
@@ -264,19 +266,17 @@ struct SequencePart
         genView.tracePlayX =
             playing ? static_cast<float>(std::clamp((elapsed - static_cast<double>(winOrigin)) / winSteps, 0.0, 1.0))
                     : -1.0f;
-        for (int i = 0; i < gui::screens::GenerateView::kTraceSamples; ++i)
+        // Clock windows of 16, 32 or 64 steps divide the trace exactly. Draw the sample once,
+        // repeating its values across the trace but marking the burst and clock edge only once.
+        const int width = gui::screens::GenerateView::kTraceSamples / winSteps;
+        for (int step = 0; step < winSteps; ++step)
         {
-            const long long stepAt =
-                winOrigin + (static_cast<long long>(i) * winSteps) / gui::screens::GenerateView::kTraceSamples;
-            const auto ch = engine::seq::woggleAt(spec, effLen, stepAt, seed, starts);
-            genView.traceStepped[static_cast<std::size_t>(i)] = static_cast<std::int16_t>(ch.stepped);
-            genView.traceWoggled[static_cast<std::size_t>(i)] = static_cast<std::int16_t>(ch.woggled);
-            // A short window repeats each sample across several pixels. Mark its edge only once.
-            if (i % (gui::screens::GenerateView::kTraceSamples / winSteps) == 0)
-            {
-                genView.traceBurst[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(ch.burstRatchet);
-                genView.traceTick[static_cast<std::size_t>(i)] = ch.clockEdge ? 1 : 0;
-            }
+            const auto ch = engine::seq::woggleAt(spec, effLen, winOrigin + step, seed, starts);
+            const auto at = static_cast<std::size_t>(step * width);
+            std::fill_n(genView.traceStepped.begin() + at, width, static_cast<std::int16_t>(ch.stepped));
+            std::fill_n(genView.traceWoggled.begin() + at, width, static_cast<std::int16_t>(ch.woggled));
+            genView.traceBurst[at] = static_cast<std::uint8_t>(ch.burstRatchet);
+            genView.traceTick[at] = ch.clockEdge ? 1 : 0;
         }
 
         // Pattern stored triggers
@@ -305,21 +305,25 @@ struct SequencePart
         genView.wheelSteps = std::min(wheelN, effLen - (wheelStart - cellStart));
         auto baseSpec = spec;
         baseSpec.woggle = 0;
+        engine::seq::RandomHalf wheelHalf, baseHalf;
         for (int i = 0; i < genView.wheelSteps; ++i)
         {
             const int phase = wheelStart + i;
             const auto clock = cycle.advance(phase);
-            const auto c = engine::seq::woggleAt(spec, effLen, clock.sixteenth(), seed, starts);
+            const auto c = spec.woggle == 0 ? engine::seq::GenChaos{}
+                                            : engine::seq::woggleAt(spec, effLen, clock.sixteenth(), seed, starts);
             for (int part = 0; part < 4; ++part)
                 if (engine::seq::cellHit(spec, cellHits(spec, effLen, c.hitDelta), effLen, spec.rotate + c.rotDelta,
-                                         part, phase, clock, seed, starts))
+                                         part, phase, clock, seed, starts, &wheelHalf))
                     genView.partMasks[static_cast<std::size_t>(part)] |= std::uint32_t{1} << i;
-            if (engine::seq::cellHit(baseSpec, spec.hits, effLen, spec.rotate, spec.part, phase, clock, seed, starts))
+            if (engine::seq::cellHit(baseSpec, spec.hits, effLen, spec.rotate, spec.part, phase, clock, seed, starts,
+                                     &baseHalf))
                 genView.basePartMask |= std::uint32_t {1} << i;
         }
 
         // STORED and the write marks describe the edit. OUT describes notes after routing, conditions and probability.
         const auto run = engine::seq::GenClock::at(pos.runStart);
+        engine::seq::RandomHalf outputHalf;
         for (int phase = 0; phase < genView.loopLength; ++phase)
         {
             const int s = genView.loopStart + phase;
@@ -328,45 +332,59 @@ struct SequencePart
             const auto su = static_cast<std::size_t>(s);
             const bool st = genView.stored[su];
             const auto clock = cycle.advance(phase);
-            const auto d = engine::seq::decide(previewSpec, st, phase, span, clock, seed, starts);
+            const auto d = engine::seq::decide(previewSpec, st, phase, span, clock, seed, starts, &outputHalf);
             const bool param = cells[su].trig == model::Trig::Param;
             const bool voiced = d.bare || (d.hit && spec.route != 1 && param);
             genView.param.set(su, param);
             genView.gated.set(su, st && ! d.play);
             genView.added.set(su, voiced);
-            const auto* lock = pat.lock(s, t, model::LockSlot::Condition);
-            const int condition = lock ? model::condition::fromLock(lock->value) : track.seq.condition;
-            const auto* probability = pat.lock(s, t, model::LockSlot::Probability);
-            const int chance = probability ? static_cast<int>(std::lround(probability->value)) : track.seq.probability;
-            const auto grid = own ? run.tick + clock.tick : engine::seq::GenClock{run.tick + clock.tick}.sixteenth();
-            const auto pass = pos.passAt(clock, genView.patternLength, pat.loops.conditionLength[ti]);
-            const bool note = d.play && (! param || voiced) && model::condition::plays(condition, pass) &&
-                              engine::seq::Sequencer::chanceWins(seed, starts, grid, t, chance);
-            if (note)
+            // Keep the edit marks even when the note is gated, conditional or loses its probability roll.
+            const int index = phase - wheelStart;
+            const bool onWheel = index >= 0 && index < genView.wheelSteps;
+            const auto bit = onWheel ? std::uint32_t{1} << index : 0u;
+            if (st)
+                genView.wheelStored |= bit;
+            if (st && ! d.play)
+                genView.wheelGated |= bit;
+            if (! d.play || (param && ! voiced))
+                continue;
+
+            int condition = track.seq.condition;
+            int chance = track.seq.probability;
+            int repeats = cells[su].retrig != 0    ? cells[su].retrig
+                          : voiced && d.burst >= 2 ? d.burst
+                                                   : track.seq.retriggerCount;
+            // Locks for one step and track are contiguous. Find them once, only for a possible note.
+            if (! pat.locks.empty())
             {
-                genView.output.set(su);
-                genView.stepVel[su] =
-                    static_cast<std::uint8_t>(voiced ? d.velocity : std::clamp<int>(cells[su].velocity, 1, 127));
-                const auto* count = pat.lock(s, t, model::LockSlot::RetriggerCount);
-                const int repeats = count                    ? static_cast<int>(std::lround(count->value))
-                                    : cells[su].retrig != 0  ? cells[su].retrig
-                                    : voiced && d.burst >= 2 ? d.burst
-                                                             : track.seq.retriggerCount;
-                if (repeats > 1)
-                    genView.stepBurst[su] = static_cast<std::uint8_t>(std::min(repeats, 16));
+                const model::StepLock key {static_cast<std::uint8_t>(s), static_cast<std::uint8_t>(t)};
+                auto it = std::lower_bound(pat.locks.begin(), pat.locks.end(), key, model::StepLock::before);
+                for (; it != pat.locks.end() && it->step == s && it->track == t; ++it)
+                {
+                    if (it->slot == model::LockSlot::Condition)
+                        condition = model::condition::fromLock(it->value);
+                    else if (it->slot == model::LockSlot::Probability)
+                        chance = static_cast<int>(std::lround(it->value));
+                    else if (it->slot == model::LockSlot::RetriggerCount)
+                        repeats = static_cast<int>(std::lround(it->value));
+                }
             }
-            if (phase >= wheelStart && phase < wheelStart + genView.wheelSteps)
+            if (condition != model::condition::kAlways &&
+                ! model::condition::plays(condition, pos.passAt(clock, genView.patternLength, pat.loops.conditionLength[ti])))
+                continue;
+            const auto grid = own ? run.tick + clock.tick : engine::seq::GenClock{run.tick + clock.tick}.sixteenth();
+            if (! engine::seq::Sequencer::chanceWins(seed, starts, grid, t, chance))
+                continue;
+            genView.output.set(su);
+            genView.stepVel[su] =
+                static_cast<std::uint8_t>(voiced ? d.velocity : std::clamp<int>(cells[su].velocity, 1, 127));
+            if (repeats > 1)
+                genView.stepBurst[su] = static_cast<std::uint8_t>(std::min(repeats, 16));
+            if (onWheel)
             {
-                const auto index = static_cast<std::size_t>(phase - wheelStart);
-                const auto bit = std::uint32_t{1} << index;
-                if (st)
-                    genView.wheelStored |= bit;
-                if (note)
-                    genView.wheelOut |= bit;
-                else if (genView.gated[su])
-                    genView.wheelGated |= bit;
-                genView.wheelVel[index] = genView.stepVel[su];
-                genView.wheelBurst[index] = genView.stepBurst[su];
+                genView.wheelOut |= bit;
+                genView.wheelVel[static_cast<std::size_t>(index)] = genView.stepVel[su];
+                genView.wheelBurst[static_cast<std::size_t>(index)] = genView.stepBurst[su];
             }
         }
         return &genView;

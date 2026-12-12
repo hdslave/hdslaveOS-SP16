@@ -274,11 +274,23 @@ inline bool chance(const GenSpec& spec, int hits, int steps, GenClock clock, std
 }
 } // namespace detail
 
+// One optional checkpoint per track or preview pass. HALF needs the parity of the preceding RANDOM hits.
+// Key it by the complete draw inputs, including the cell origin and track grid, so it is safe across edits,
+// loops, seeks and changes of source. A cold lookup still gives the same answer from the clock alone.
+struct RandomHalf
+{
+    GenSpec spec{};
+    GenClock origin{};
+    std::uint64_t seed = 0, starts = 0;
+    int steps = 0, next = 0;
+    bool keep = true;
+};
+
 // True when step `index` of the cell is a hit of `part`, with `hits` (EUCLID, RANDOM) and `rotate` already moved by
 // the chaos. `clock` identifies the track grid point. Only RANDOM draws on it. Under
 // SEED LINK every RANDOM track draws from one stream: give tracks their own SEED for independent chances.
 inline bool cellHit(const GenSpec& spec, int hits, int steps, int rotate, int part, int index, GenClock clock,
-                    std::uint64_t seed, std::uint64_t starts) noexcept
+                    std::uint64_t seed, std::uint64_t starts, RandomHalf* half = nullptr) noexcept
 {
     if (steps < 1)
         return false;
@@ -292,23 +304,50 @@ inline bool cellHit(const GenSpec& spec, int hits, int steps, int rotate, int pa
         const bool body = detail::chance(spec, k, steps, draw, seed, starts);
         if (part == 2)
             return k > 0 && k < steps && ! body;
-        if (part != 3 || ! body)
+        if (part != 3 || (! body && half == nullptr))
             return body;
 
-        // HALF keeps the first, third, ... BODY hit in this cell. Derive parity from earlier draws
-        // so seeking or rendering a block twice never advances a hidden counter.
+        // HALF keeps the first, third, ... BODY hit in this cell. In order, no history needs re-drawing.
         const int phase = detail::wrap(index, steps);
         if (spec.woggle == 0 && k == steps)
             return (phase & 1) == 0;
+        const auto origin = clock.advance(-phase);
+        int first = 0;
         bool keep = true;
-        for (int back = 1; back <= phase; ++back)
+        if (half != nullptr)
         {
-            const auto prev = clock.advance(-back);
+            if (half->steps == steps && half->origin.tick == origin.tick && half->origin.stride == origin.stride &&
+                half->seed == seed && half->starts == starts && half->spec == spec)
+            {
+                first = half->next;
+                keep = half->keep;
+            }
+            else
+                *half = {spec, origin, seed, starts, steps};
+        }
+        // A sparse GATE can skip straight to a rest. Defer filling that gap until a hit needs it.
+        if (! body && first != phase)
+            return false;
+        // Offsets, swing and fade lookahead can visit a point twice or out of order. Toggling a hit
+        // undoes it too. Use the shorter path from the checkpoint or the start of the cell.
+        if (first - phase > phase)
+        {
+            first = 0;
+            keep = true;
+        }
+        for (int i = std::min(first, phase); i < std::max(first, phase); ++i)
+        {
+            const auto prev = origin.advance(i);
             const auto c = spec.woggle == 0 ? GenChaos {} : woggleAt(spec, steps, prev.sixteenth(), seed, starts);
             if (detail::chance(spec, spec.hits + c.hitDelta, steps, prev.advance(-spec.rotate - c.rotDelta), seed, starts))
                 keep = ! keep;
         }
-        return keep;
+        if (half != nullptr)
+        {
+            half->next = phase + 1;
+            half->keep = keep != body;
+        }
+        return body && keep;
     }
     const auto* rhythm = model::genRhythm(spec.cell);
     if (rhythm == nullptr)
@@ -331,7 +370,7 @@ inline bool cellHit(const GenSpec& spec, int hits, int steps, int rotate, int pa
 }
 
 inline GenDecision decide(const GenSpec& spec, bool stored, int phase, int span, GenClock clock, std::uint64_t seed,
-                          std::uint64_t starts) noexcept
+                          std::uint64_t starts, RandomHalf* half = nullptr) noexcept
 {
     GenDecision d;
     if (! spec.enabled)
@@ -344,7 +383,7 @@ inline GenDecision decide(const GenSpec& spec, bool stored, int phase, int span,
         spec.woggle == 0 && spec.burst == 0 ? GenChaos{} : woggleAt(spec, n, clock.sixteenth(), seed, starts);
     const int hits = std::clamp(static_cast<int>(spec.hits) + c.hitDelta, 0, n);
     const int rotate = static_cast<int>(spec.rotate) + c.rotDelta;
-    const bool hit = cellHit(spec, hits, n, rotate, spec.part, phase, clock, seed, starts);
+    const bool hit = cellHit(spec, hits, n, rotate, spec.part, phase, clock, seed, starts, half);
     d.hit = hit;
     d.velocity = c.velocity;
     if (hit && c.burstRatchet >= 2)

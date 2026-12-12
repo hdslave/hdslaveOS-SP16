@@ -1,6 +1,7 @@
 // GENERATE: the Euclidean cell, the clocked chaos, and the sequencer playing it on the transport grid.
 #include "SeqRig.h"
 
+#include "base/StepMask.h"
 #include "engine/seq/Generative.h"
 #include "model/TrackLoop.h"
 
@@ -159,6 +160,63 @@ TEST_CASE("generative: an empty track plays four on the floor, on the clock", "[
         CHECK(ons[4].frame == frameOf(4.0));
 }
 
+TEST_CASE("generative: track offsets follow a live exchange on an empty pattern", "[seq][generative][track-exchange]")
+{
+    Rig r;
+    r.setPattern(0, 0, pattern(16, 0, {}));
+    r.seq.setGenerative(0, 0, still(4, 16));
+    r.seq.setTrackOffset(0, 0, 24);
+    r.clock.play();
+    r.runUntilPpq(0.5);
+    r.seq.exchangeTracks(0, 0, 1, true);
+    r.runUntilPpq(1.5);
+    r.seq.setTrackOffset(0, 1, -24);
+    r.runUntilPpq(2.5);
+    r.seq.setTrackOffset(0, 1, 0);
+    r.runUntilPpq(3.5);
+
+    const auto first = r.of(NoteKind::On, 0);
+    const auto second = r.of(NoteKind::On, 1);
+    REQUIRE(first.size() == 1);
+    CHECK(first[0].frame == frameOf(0.125));
+    REQUIRE(second.size() == 3);
+    CHECK(second[0].frame == frameOf(1.125));
+    CHECK(second[1].frame == frameOf(1.875));
+    CHECK(second[2].frame == frameOf(3.0));
+}
+
+TEST_CASE("generative: moving and releasing MIDI FX SHIFT takes each hit once", "[seq][generative][midifx]")
+{
+    for (bool own : {false, true})
+        for (bool bypass : {false, true})
+        {
+            CAPTURE(own, bypass);
+            Rig r;
+            auto pat = pattern(16, 0, {});
+            if (own)
+                pat.loops.length[0] = 8;
+            r.setPattern(0, 0, pat);
+            r.seq.setGenerative(0, 0, own ? still(2, 8) : still(4, 16));
+            r.clock.play();
+            r.runUntilPpq(0.95);
+            const auto now = r.clock.block * engine::kBlockFrames;
+            r.seq.setEarlyShift(0, -0.5); // quarter 1 moved behind the playhead
+            r.runUntilPpq(1.93);
+            if (bypass)
+                r.seq.setMidiFxOff(0, 0, 1);
+            else
+                r.seq.setEarlyShift(0, 0.0);
+            r.runUntilPpq(3.1);
+
+            const auto ons = r.of(NoteKind::On, 0);
+            REQUIRE(ons.size() == 4);
+            CHECK(ons[0].frame == 0);
+            CHECK(ons[1].frame == now);
+            CHECK(ons[2].frame == frameOf(1.875)); // already heard when SHIFT was removed
+            CHECK(ons[3].frame == frameOf(3.0));
+        }
+}
+
 TEST_CASE("generative: GATE keeps stored steps, ADD fills gaps, PLAY dresses a hit", "[seq][generative]")
 {
     std::initializer_list<int> all {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
@@ -257,6 +315,54 @@ TEST_CASE("GENERATE RANDOM draws on the track grid and HALF alternates actual BO
         }
         CHECK(different);
     }
+}
+
+TEST_CASE("GENERATE RANDOM HALF follows BODY after seeks, grid changes and edits", "[seq][generative]")
+{
+    using engine::seq::GenClock;
+    auto g = still(32, 0, 0, 3);
+    g.cell = model::kGenCellRandom;
+    g.woggle = 83;
+    g.rate = 0;
+    g.burst = 90;
+    engine::seq::RandomHalf half;
+    const auto check = [&](GenClock origin, int span, std::uint64_t seed, std::uint64_t starts)
+    {
+        auto body = g;
+        body.part = 0;
+        base::StepMask expected;
+        bool keep = true;
+        for (int i = 0; i < span; ++i)
+        {
+            if (decide(body, false, i, span, origin.advance(i), seed, starts).hit)
+            {
+                expected[static_cast<std::size_t>(i)] = keep;
+                keep = ! keep;
+            }
+        }
+        const auto visit = [&](int i)
+        {
+            CAPTURE(i, span, origin.tick, origin.stride, seed, starts);
+            const auto d = decide(g, false, i, span, origin.advance(i), seed, starts, &half);
+            CHECK(d.hit == expected[static_cast<std::size_t>(i)]);
+        };
+        // Start late, repeat a point, then move back across a swing or offset boundary.
+        for (int i : {span - 1, span - 1, span - 3, span - 2, 1, 10, 0})
+            visit(i);
+        for (int i = 0; i < span; ++i)
+            visit(i);
+    };
+    check({-48, 12}, 128, 7, 1);
+    check({-48, 16}, 128, 7, 1);
+    check({-48, 16}, 128, 7, 2);
+    check({-48, 16}, 128, 0, 2);
+    check({-48, 16}, 31, 0, 2);
+    g.rotate = 13;
+    check({-48, 16}, 31, 0, 2);
+    check({448, 16}, 31, 0, 2);
+    g.woggle = 0;
+    g.hits = 12;
+    check({448, 16}, 31, 0, 2);
 }
 
 TEST_CASE("GENERATE fades a zero-velocity PARAM only when it becomes a note", "[seq][generative]")

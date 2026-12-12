@@ -141,7 +141,6 @@ public:
         early_[t] = ppq;
         const auto bit = 1u << t;
         earlyTracks_ = ppq < 0.0 ? earlyTracks_ | bit : earlyTracks_ & ~bit;
-        anyEarly_ = earlyTracks_ != 0;
     }
     void setTrackCondition(int scene, int track, int value) noexcept;
     void setTrackProbability(int scene, int track, int percent) noexcept; // 0–100 (seq.probability)
@@ -294,8 +293,8 @@ private:
     void applyCut() noexcept;
     void clearSources() noexcept;
 
-    bool generateStep(StepCell& cell, const GenSpec& spec, bool stored, int phase, int span,
-                      GenClock clock) const noexcept;
+    bool generateStep(StepCell& cell, const GenSpec& spec, bool stored, int phase, int span, GenClock clock,
+                      int track) noexcept;
     static float gateOf(float trackGate, const notes::LockSet* locks) noexcept;
     bool conditionMet(const Where& w, int track, const notes::LockSet* locks, double gridPpq) const noexcept;
     bool stepWins(int scene, int track, const notes::LockSet* locks, double gridPpq, double gridUnit) const noexcept;
@@ -312,20 +311,21 @@ private:
     std::array<std::array<std::uint8_t, kTracks>, kScenes> condition_ {};
     std::array<std::array<std::uint8_t, kTracks>, kScenes> prob_ {}; // seq.probability (filled with 100)
     std::array<std::array<GenSpec, kTracks>, kScenes> gen_ {};
+    std::array<std::uint16_t, kScenes> offsetTracks_ {}; // tracks with a nonzero track OFF SET
     std::array<std::uint16_t, kScenes> genVoice_ {}; // bit t: GENERATE can sound with no stored trigger (PLAY, ADD)
     std::uint64_t seed_ = 0, starts_ = 0, chanceSkipped_ = 0;
     double swing_ = 0.0; // in PPQ
     std::array<std::array<std::uint16_t, base::kPatterns>, kScenes> midiFxOff_ {}; // MIDI FX OFF per pattern
     std::array<double, kTracks> early_ {}; // negative MIDI FX SHIFT per track, PPQ (≤ 0)
     std::uint32_t earlyTracks_ = 0; // bit t: early_[t] < 0
-    bool anyEarly_ = false;
+    std::uint16_t aheadTracks_ = 0; // tracks with steps already decided past the last segment end
     // A SHIFT that moves while the track plays: per track, the time without SHIFT (grid + OFF SET) up to which its steps
     // were sounded or passed over (decided_), carried to the next segment of the same pattern that continues it. A
     // segment [a, b) takes the steps from there to b minus its SHIFT, so each step is taken once: a SHIFT moved toward 0
     // waits for the steps it already sounded early, and one moved earlier sounds the steps it moved before a at a. A
     // segment that does not continue the last one (a start, a locate, another pattern, another track source) begins at
-    // a minus its SHIFT, as a steady SHIFT always does. segFrom_ is the segment's own start, segMoved_ the tracks whose
-    // start is not that (emit → emitGrid; the others keep the exact [a, b) test of the shifted time).
+    // a minus its SHIFT, as a steady SHIFT always does. segFrom_ is only valid for the tracks in segMoved_,
+    // where the start differs from a minus SHIFT. Other tracks use the exact [a, b) test of the shifted time.
     std::array<double, kTracks> decided_ {}, segFrom_ {};
     std::array<std::uint8_t, kTracks> decidedSrc_ {};
     std::uint16_t segMoved_ = 0;
@@ -389,5 +389,8 @@ private:
         std::uint8_t origin = EngineEvent::kOriginMidi; // a MIDI IN key's, or a pad's (kOriginLive)
     };
     std::array<HeldKey, notes::NoteRouter::kMaxHeldMidi> heldKeys_ {};
+
+    // Keep the optional RANDOM history out of the data used on every block.
+    std::array<RandomHalf, kTracks> randomHalf_{};
 };
 } // namespace engine::seq
