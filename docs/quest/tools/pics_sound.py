@@ -92,23 +92,24 @@ def fxwall() -> str:
 def plugins() -> str:
     carts = [("ANVIL", "PERCUSSION SYNTH", AQUA, 0), ("CORTEX FILTER", "STEREO FILTER EFFECT", MINT, 1),
              ("KERF", "MONO SUBTRACTIVE SYNTH", "#ff9c33", 0),
+             ("MACHINE", "SYNTH AND DRUM KIT", "#ff729c", 0),
              ("REVERIE", "PAD AND CHORD SYNTH", IRIS, 0), ("SLINK", "ACID BASS SYNTH", LIME, 0)]
     D = 3.5 * len(carts)
     slot = 100 / len(carts)
-    sock = [168, 338]  # track socket, fx socket (y of the docked cartridge)
+    sock = [172, 342]  # track socket, fx socket (y of the docked cartridge)
     px = 610
     css, out = "", ""
     for i, (name, kind, col, s) in enumerate(carts):
-        y = 95 + i * 69
+        y = 84 + i * 61
         dx, dy = px - 44 - 232, sock[s] - y
         docked = f"translate({dx}px,{dy}px)"
         rest = "translate(0,0)"
         css += kf(f"c{i}", [(i * slot, rest), ((i + .2) * slot, docked),
                            ((i + .8) * slot, docked), ((i + 1) * slot, rest)], "transform")
-        out += (f'<g style="animation:c{i} {D}s cubic-bezier(.6,0,.2,1) infinite">{glass(44, y, 250, 62, 12, col)}'
-                f'<rect x="286" y="{y + 16}" width="18" height="30" rx="3" fill="url(#chrome)"/>'
-                f'<circle cx="64" cy="{y + 31}" r="7" fill="{col}"/>'
-                f'{text(DISPLAY, name, 15, 82, y + 28, "#ffffff", spacing=.8)}{text(LABEL, kind, 9, 82, y + 46, MUTED, spacing=1)}</g>')
+        out += (f'<g style="animation:c{i} {D}s cubic-bezier(.6,0,.2,1) infinite">{glass(44, y, 250, 56, 12, col)}'
+                f'<rect x="286" y="{y + 13}" width="18" height="30" rx="3" fill="url(#chrome)"/>'
+                f'<circle cx="64" cy="{y + 28}" r="7" fill="{col}"/>'
+                f'{text(DISPLAY, name, 15, 82, y + 25, "#ffffff", spacing=.8)}{text(LABEL, kind, 9, 82, y + 43, MUTED, spacing=1)}</g>')
     css += ".osc{stroke-dasharray:14 10;animation:osc 1.2s linear infinite}@keyframes osc{to{stroke-dashoffset:-48}}"
     # each trace stays inside its screen (x px+90 to px+286), with a 10px margin either side
     wx = lambda k: n(px + 100 + k * 176 / 49)
@@ -125,10 +126,10 @@ def plugins() -> str:
 <rect x="{px + 22}" y="346" width="54" height="56" rx="8" fill="#01070a" stroke="{LINE}"/>
 <rect x="{px + 90}" y="346" width="196" height="56" rx="8" fill="#020c10" stroke="{LINE}"/><path class="osc" d="{wavef}" fill="none" stroke="{MINT}" stroke-width="2"/>
 {pill(px + 174, 120, 52, 24, "CLAP", color=LIME, size=11)}{pill(px + 232, 120, 46, 24, "LV2", color=LIME, size=11)}
-{text(BODY_R, "The five plug-ins bundled on the DriftOS stick.", 16, 44, 465, MUTED)}
+{text(BODY_R, "The six plug-ins bundled on the DriftOS stick.", 16, 44, 472, MUTED)}
 """
     return frame(960, 540, "05", "Plug-in tracks", "Stock has no plug-ins. DriftOS hosts CLAP and LV2 instruments and effects.",
-                 body, css, desc="Anvil, Kerf, Reverie and Slink slide into a PLUGIN track. Cortex Filter slides into a PLUGIN FX slot.")
+                 body, css, desc="Anvil, Kerf, Machine, Reverie and Slink slide into a PLUGIN track. Cortex Filter slides into a PLUGIN FX slot.")
 
 
 # ── chapter 6: grain and wave ──────────────────────────────────────────────────────────────────────────────────────
