@@ -191,7 +191,7 @@ TEST_CASE("distortion: high drive suppresses folded partials and retains the low
                 for (int i = 0; i < length; ++i)
                 {
                     const double a = 6.283185307179586 * harmonic * bin * i / length;
-                    const double x = out[static_cast<std::size_t>(2 * length + i)];
+                    const double x = static_cast<double>(out[static_cast<std::size_t>(2 * length + i)]);
                     re += x * std::cos(a);
                     im += x * std::sin(a);
                 }

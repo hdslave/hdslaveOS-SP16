@@ -239,7 +239,8 @@ void Reverb::targets(bool snap) noexcept
         for (int i = 0; i < kLines; ++i)
         {
             float a = 0.0f, b = 0.0f;
-            dsp::reverb::absorbent(dTgt_[i], fs_, decaySeconds_, dampingHz_, kDampRatio, a, b);
+            dsp::reverb::absorbent(static_cast<double>(dTgt_[i]), fs_, static_cast<double>(decaySeconds_),
+                                   static_cast<double>(dampingHz_), static_cast<double>(kDampRatio), a, b);
             aTgt_[i] = a;
             bTgt_[i] = b * kInvSqrt8;
         }

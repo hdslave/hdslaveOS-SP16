@@ -15,7 +15,7 @@ inline double log2Normal(float x) noexcept
 {
     const auto bits = std::bit_cast<std::uint32_t>(x);
     int exponent = static_cast<int>(bits >> 23) - 127;
-    double m = std::bit_cast<float>((bits & 0x007fffffu) | 0x3f800000u);
+    double m = static_cast<double>(std::bit_cast<float>((bits & 0x007fffffu) | 0x3f800000u));
     if (m > std::numbers::sqrt2)
     {
         m *= 0.5;

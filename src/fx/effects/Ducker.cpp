@@ -63,7 +63,7 @@ float curveTarget(float c, float phase, double floor, double amount) noexcept
     if (c >= 0.009f && c <= 101.0f && phase >= 0.0f && phase <= 1.0f)
     {
         if (phase == 1.0f)
-            return static_cast<float>(target(c));
+            return static_cast<float>(target(static_cast<double>(c)));
         const double power = dsp::dynamics::exp2Normal(dsp::dynamics::log2Normal(c) * static_cast<double>(phase));
         const double value = target(power);
         // The reduced exponential and log contribute < 1e-13 relative
@@ -304,7 +304,7 @@ int Ducker::attackSeg(int pos, int n) noexcept // 0xf69e4
                 x = std::min(x, 1.0f);
                 float tgt;
                 if (curve)
-                    tgt = curveTarget<true>(c, x, 1.0f - D, span);
+                    tgt = curveTarget<true>(c, x, static_cast<double>(1.0f - D), static_cast<double>(span));
                 else
                     tgt = (1.0f - D) + span * (1.0f - x);
                 inc = (tgt - g) / static_cast<float>(cnt);
@@ -387,7 +387,7 @@ int Ducker::releaseSeg(int pos, int n) noexcept // 0xf6c6c
                     y = 1.0f;
                 if (curve)
                 {
-                    const float tgt = curveTarget<false>(c, y, 1.0f - D, D);
+                    const float tgt = curveTarget<false>(c, y, static_cast<double>(1.0f - D), static_cast<double>(D));
                     inc = (tgt - g) / static_cast<float>(cnt);
                 }
                 else
