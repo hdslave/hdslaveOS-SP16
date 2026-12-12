@@ -358,3 +358,262 @@ TEST_CASE("TWO BAND: an attack after a short silent lead-in stays on time", "[st
         }
     }
 }
+
+TEST_CASE("Stretch: sharp attacks over a sustained note do not repeat or cut the note", "[stretch][stability]")
+{
+    // An unbroken low note with short, bright ticks. Between the ticks neither channel should
+    // have a sudden step, even when an outgoing grain reaches the next attack before its beat.
+    auto left = sine(110250, 83.0, 0.14f);
+    auto right = sine(110250, 107.0, 0.11f);
+    struct Setting
+    {
+        double time, pitch;
+        int tier;
+    };
+    constexpr int interval = 11025;
+    for (std::size_t i = interval; i < left.size(); i += interval)
+    {
+        left[i] += 0.75f;
+        right[i] -= 0.36f;
+    }
+    for (const auto backend : {"two-band", "wsola"})
+    {
+        auto s = dsp::stretch::findBackend(backend)();
+        s->prepare(kRate, 64, 2);
+        for (const auto [time, pitch, tier] : {Setting {0.8, 1.0, 0}, Setting {1.25, 1.0, 0}, Setting {0.5, 0.5, 0},
+                                              Setting {0.8, 1.0, 1}, Setting {1.25, 1.0, 1}, Setting {0.5, 0.5, 1}})
+        {
+            CAPTURE(backend, time, pitch, tier);
+            s->setQuality(tier);
+            s->setRatios(time, pitch);
+            s->reset();
+            const auto out = run(*s, left, right, static_cast<int>(96000 * time));
+            CHECK_FALSE(out.allocated);
+            // At half pitch Hermite interpolation spreads a one-sample tick over seven samples.
+            // Its first nonzero tap can precede the peak by three samples.
+            const int radius = pitch == 0.5 ? 7 : 3;
+            float step = 0, weakest = 1;
+            for (std::size_t i = 1; i < out.l.size(); ++i)
+            {
+                const double offset = std::remainder(static_cast<double>(i), interval * time);
+                if (std::abs(offset) > radius)
+                    step = std::max({step, std::abs(out.l[i] - out.l[i - 1]), std::abs(out.r[i] - out.r[i - 1])});
+            }
+            for (int beat = 1; beat <= 8; ++beat)
+            {
+                const auto i = static_cast<std::size_t>(std::lround(beat * interval * time));
+                const auto* peak = out.l.data() + i;
+                weakest = std::min(weakest, *std::max_element(peak - 3, peak + 4));
+            }
+            CHECK(step < 0.02f);
+            CHECK(weakest > 0.50f);
+        }
+    }
+}
+
+TEST_CASE("WSOLA: opposite stereo channels stay in tune", "[stretch][stability]")
+{
+    auto s = dsp::stretch::makeWsola();
+    s->prepare(kRate, 64, 2);
+    const auto left = sine(110250, 220.0);
+    auto right = left;
+    for (auto& v : right)
+        v = -v;
+    s->setRatios(1.25, 1.0);
+    s->reset();
+    const auto out = run(*s, left, right, 88200);
+    CHECK(std::abs(frequency(out.l, 5000, 83000) - 220.0) < 0.5);
+    CHECK(rms(out.l, 5000, 83000) > 0.34);
+    s->reset();
+    const auto same = run(*s, left, left, 88200);
+    CHECK((out.l == same.l));
+}
+
+TEST_CASE("TWO BAND: unity consumes exactly the input until the first tempo change", "[stretch][stability]")
+{
+    auto s = dsp::stretch::makeTwoBand();
+    s->prepare(kRate, 64, 2);
+    const auto left = sine(32768, 97.0);
+    const auto right = sine(32768, 116.0);
+    s->setRatios(1.0, 1.0);
+    s->reset();
+    constexpr int start = 128 * 64;
+    const auto out = run(*s, left, right, 16384, 64, [](int b, dsp::stretch::TimeStretcher& st) {
+        if (b == 128)
+            st.setRatios(1.25, 1.0);
+    });
+    CHECK_FALSE(out.allocated);
+    CHECK(out.consumedAt[127] == start);
+    CHECK(std::equal(left.begin(), left.begin() + start, out.l.begin()));
+    CHECK(std::equal(right.begin(), right.begin() + start, out.r.begin()));
+    CHECK(std::abs(out.l[start] - left[start]) < 1.0e-6f);
+    CHECK(std::abs(out.r[start] - right[start]) < 1.0e-6f);
+    CHECK(rms(out.l, start, out.l.size()) > 0.25);
+}
+
+TEST_CASE("TWO BAND: pad starts bound the initial pull and build the search lead gradually", "[stretch][stability]")
+{
+    auto s = dsp::stretch::makeTwoBand();
+    s->prepare(kRate, 64, 2);
+    const auto in = sine(32768, 55.0);
+    for (double time : {0.25, 0.5, 1.25, 4.0})
+        for (double pitch : {0.5, 1.0, 2.0})
+        {
+            CAPTURE(time, pitch);
+            s->setRatios(time, pitch);
+            s->reset();
+            const auto out = run(*s, in, in, 4096);
+            // One usable tile and two filter guards. The fastest clock and
+            // a typical drum loop both need at most two extra frames per sample.
+            const int growth = time <= 0.5 || (time == 1.25 && pitch == 1.0) ? 2 : 4;
+            const auto limit = static_cast<int>(std::ceil(64 / time)) + growth * 64;
+            CHECK(out.consumedAt.front() <= 3 * 256 + limit);
+            int largest = 0;
+            for (std::size_t i = 1; i < out.consumedAt.size(); ++i)
+                largest = std::max(largest, static_cast<int>(out.consumedAt[i] - out.consumedAt[i - 1]));
+            CHECK(largest <= limit);
+            CHECK_FALSE(out.allocated);
+            CHECK(finite(out.l));
+            CHECK(rms(out.l, 0, 4096) > 0.23);
+        }
+}
+
+TEST_CASE("TWO BAND: fast playback waits for the first bass match", "[stretch][stability]")
+{
+    auto s = dsp::stretch::makeTwoBand();
+    s->prepare(kRate, 64, 2);
+    const auto in = sine(65536, 33.0);
+    // Inspect the first overlaps, before the lookahead reaches its steady size.
+    for (double time : {0.25, 0.26, 0.5})
+        for (double pitch : {0.5, 1.0, 2.0})
+        {
+            CAPTURE(time, pitch);
+            s->setRatios(time, pitch);
+            s->reset();
+            const auto out = run(*s, in, in, 12288);
+            CHECK(std::abs(frequency(out.l, 2048, 11264) - 33.0 * pitch) < 0.08);
+            CHECK(rms(out.l, 2048, 11264) > 0.32);
+        }
+}
+
+TEST_CASE("TWO BAND: a constant input stays flat across filter boundaries", "[stretch][stability]")
+{
+    // The two bands read different parts of the same note. Even small errors at the end of the
+    // reverse filter's lookahead can turn into a repeating step once the bands are out of phase.
+    auto s = dsp::stretch::makeTwoBand();
+    const std::vector<float> in(65536, 0.25f);
+    for (const double rate : {44100.0, 48000.0, 96000.0})
+    {
+        CAPTURE(rate);
+        s->prepare(rate, 64, 2);
+        s->setRatios(1.25, 1.0);
+        s->reset();
+        const auto out = run(*s, in, in, 49152, 64, [](int b, dsp::stretch::TimeStretcher& st) {
+            st.setRatios(b % 32 < 16 ? 1.25 : 0.8, b % 48 < 24 ? 0.75 : 1.5);
+        });
+        CHECK_FALSE(out.allocated);
+        float error = 0.0f;
+        for (std::size_t i = 16384; i < out.l.size(); ++i)
+            error = std::max(error, std::abs(out.l[i] - 0.25f));
+        CHECK(error < 1.0e-5f);
+    }
+}
+
+TEST_CASE("Stretch: deep bass stays in tune without level pumping", "[stretch][stability]")
+{
+    for (const char* backend : {"wsola", "two-band"})
+    {
+        auto s = dsp::stretch::findBackend(backend)();
+        s->prepare(kRate, 64, 2);
+        for (const int tier : {0, 1})
+            for (const double hz : {41.2, 55.0})
+                for (const double pitch : {0.5, 1.0})
+                {
+                    CAPTURE(backend, tier, hz, pitch);
+                    const auto in = sine(65536, hz);
+                    s->setQuality(tier);
+                    s->setRatios(1.25, pitch);
+                    s->reset();
+                    const auto out = run(*s, in, in, 65536);
+                    CHECK_FALSE(out.allocated);
+                    const auto period = static_cast<std::size_t>(std::lround(kRate / (hz * pitch)));
+                    double quietest = 1.0;
+                    for (std::size_t i = 8192; i + period < out.l.size(); i += 128)
+                        quietest = std::min(quietest, rms(out.l, i, i + period));
+                    CHECK(quietest > 0.34);
+                    CHECK(std::abs(frequency(out.l, 8192, out.l.size()) - hz * pitch) < 0.15);
+                }
+    }
+}
+
+TEST_CASE("TWO BAND: fractional grain alignment preserves the treble", "[stretch][two-band]")
+{
+    auto s = dsp::stretch::makeTwoBand();
+    s->prepare(kRate, 64, 2);
+    const auto in = sine(65536, 9500.0);
+    s->setRatios(1.25, 1.0);
+    s->reset();
+    const auto out = run(*s, in, in, 65536);
+    CHECK(rms(out.l, 8192, out.l.size()) > 0.325);
+}
+
+TEST_CASE("Stretch: fast drum rolls after a quiet lead-in keep every beat", "[stretch][stability]")
+{
+    // At +12 semitones, 50 ms between hits leaves only 78 frames between WSOLA windows.
+    // Move the first hit to both sides of the onset detector's tile boundary.
+    constexpr int spacing = 2205;
+    for (const int first : {137, 256, 990})
+    {
+        auto in = sine(32768, 55.0, 0.13f);
+        for (int hit = first; hit + 90 < static_cast<int>(in.size()); hit += spacing)
+            for (int j = 0; j < 90; ++j)
+                in[static_cast<std::size_t>(hit + j)] += 0.7f * std::exp(-0.12f * static_cast<float>(j));
+        for (const char* backend : {"two-band", "wsola"})
+        {
+            auto s = dsp::stretch::findBackend(backend)();
+            s->prepare(kRate, 64, 2);
+            for (const double time : {0.8, 1.25, 2.0})
+            {
+                CAPTURE(backend, first, time);
+                s->setRatios(time, 2.0);
+                s->reset();
+                const auto out = run(*s, in, in, static_cast<int>(24000 * time));
+                CHECK_FALSE(out.allocated);
+                float weakest = 1.0f, between = 0.0f;
+                for (int hit = first; hit < 24000; hit += spacing)
+                {
+                    const auto* at = out.l.data() + std::lround(hit * time);
+                    weakest = std::min(weakest, *std::max_element(at - 6, at + 7));
+                }
+                for (std::size_t i = 0; i < out.l.size(); ++i)
+                {
+                    const double d = std::remainder(static_cast<double>(i) - first * time, spacing * time);
+                    if (d < -12.0 || d > 40.0)
+                        between = std::max(between, std::abs(out.l[i]));
+                }
+                CHECK(weakest > 0.35f);
+                CHECK(between < 0.22f);
+            }
+        }
+    }
+}
+
+TEST_CASE("WSOLA: bass harmonics do not retrigger the attack detector", "[stretch][stability]")
+{
+    constexpr double hz = 49.0;
+    std::vector<float> in(44100);
+    for (std::size_t i = 0; i < in.size(); ++i)
+    {
+        const double t = static_cast<double>(i) / kRate;
+        const double p = 2.0 * M_PI * t * hz;
+        const double a = std::sin(std::min(1.0, t / 0.005) * M_PI / 2.0);
+        in[i] = static_cast<float>(0.44 * a * a * std::exp(-0.58 * t) *
+                                   (std::sin(p) + 0.24 * std::sin(2 * p) + 0.11 * std::sin(3 * p) + 0.045 * std::sin(5 * p)));
+    }
+    auto s = dsp::stretch::makeWsola();
+    s->prepare(kRate, 64, 2);
+    s->setRatios(1.25, 1.0);
+    s->reset();
+    const auto out = run(*s, in, in, 50000);
+    CHECK(std::abs(frequency(out.l, 8192, 49000) - hz) < 0.15);
+}
