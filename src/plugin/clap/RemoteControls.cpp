@@ -19,7 +19,7 @@ RemoteControls::RemoteControls(Instance& instance) : inst_(instance)
     v1_ = screenV1(inst_);
     if (v1_ != nullptr && v1_->knobs == nullptr)
         v1_ = nullptr;
-    lastSuggested_ = inst_.suggestedPage();
+    lastSuggestion_ = inst_.pageSuggestionSerial();
     refresh();
 }
 
@@ -144,6 +144,21 @@ void RemoteControls::buildFallback()
     flush();
 }
 
+void RemoteControls::followSuggestion()
+{
+    const auto serial = inst_.pageSuggestionSerial();
+    if (lastSuggestion_ == serial)
+        return;
+    lastSuggestion_ = serial;
+    const clap_id id = inst_.suggestedPage();
+    for (int i = 0; i < pageCount(); ++i)
+        if (pages_[static_cast<std::size_t>(i)].pageId == id)
+        {
+            selectPage(i);
+            break;
+        }
+}
+
 void RemoteControls::idle(std::uint32_t nowMs)
 {
     flushPad();
@@ -151,14 +166,7 @@ void RemoteControls::idle(std::uint32_t nowMs)
         refresh();
     else
         syncScreenBank();
-    const clap_id s = inst_.suggestedPage();
-    if (s != lastSuggested_)
-    {
-        lastSuggested_ = s;
-        for (int i = 0; i < pageCount(); ++i)
-            if (pages_[static_cast<std::size_t>(i)].pageId == s)
-                selectPage(i);
-    }
+    followSuggestion();
     for (auto& g : gestures_)
         if (g.id != CLAP_INVALID_ID && (g.closing || nowMs - g.lastMs >= kGestureEndMs))
             endGesture(g);
@@ -173,6 +181,7 @@ bool RemoteControls::selectPage(int index)
 {
     if (index < 0 || index >= pageCount())
         return false;
+    lastSuggestion_ = inst_.pageSuggestionSerial(); // explicit selection wins over earlier requests
     if (index != page_)
         endGestures();
     page_ = index;
@@ -205,6 +214,7 @@ const ParamInfo* RemoteControls::paramFor(int knob, bool shift) const noexcept
 bool RemoteControls::turn(int knob, bool shift, int detents, std::uint32_t nowMs, bool fine)
 {
     syncScreenBank(); // the knob turns the parameter the plug-in's /1 bank names now (PR #16)
+    followSuggestion(); // a screen tap and a turn can arrive before the next frame
     const ParamInfo* p = paramFor(knob, shift);
     if (p == nullptr || p->readOnly() || detents == 0 || ! flushPad())
         return false;

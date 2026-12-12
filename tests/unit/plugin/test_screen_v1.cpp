@@ -8,6 +8,8 @@
 
 #include "fixtures/clap/Screen1Introspect.h"
 
+#include <clap/ext/remote-controls.h>
+
 #include <catch_amalgamated.hpp>
 
 using plugin::clap::PluginScreen;
@@ -153,6 +155,38 @@ TEST_CASE("screen v1: a plug-in with /1 and /2 is hosted through /2", "[plugin][
     CHECK_FALSE(rc.usesScreenBank()); // /2 has no bank: the host's pages
     CHECK(fx.knobReads == 0);
     CHECK(rc.pageCount() == 2);
+}
+
+TEST_CASE("remote controls: repeated page requests follow a manual change or a track switch", "[plugin][remote]")
+{
+    Hosted h(screen1Fixture(), "test.screen12");
+    const auto* host = h.inst->host();
+    const auto* remote = static_cast<const clap_host_remote_controls_t*>(
+        host->get_extension(host, CLAP_EXT_REMOTE_CONTROLS));
+    REQUIRE(remote != nullptr);
+    {
+        RemoteControls rc(*h.inst);
+        REQUIRE(rc.pageCount() == 2);
+        remote->suggest_page(host, 1);
+        rc.idle(1);
+        REQUIRE(rc.pageIndex() == 1);
+        REQUIRE(rc.selectPage(0));
+        rc.idle(2);
+        CHECK(rc.pageIndex() == 0);
+        remote->suggest_page(host, 1);
+        rc.idle(3);
+        CHECK(rc.pageIndex() == 1);
+        remote->suggest_page(host, 1);
+        REQUIRE(rc.selectPage(0)); // a newer manual selection takes precedence
+        rc.idle(4);
+        CHECK(rc.pageIndex() == 0);
+    }
+    RemoteControls reopened(*h.inst);
+    reopened.idle(5);
+    CHECK(reopened.pageIndex() == 0);
+    remote->suggest_page(host, 1);
+    REQUIRE(reopened.turn(0, false, 1, 6)); // before idle()
+    CHECK(reopened.paramFor(0, false)->id == kDelay);
 }
 
 TEST_CASE("screen v1: the knobs() bank is the encoders' page, its tab the page name", "[plugin][remote][v1]")

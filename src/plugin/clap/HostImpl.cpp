@@ -239,7 +239,10 @@ struct HostCallbacks
     static void suggestPage(const clap_host_t* h, clap_id page) noexcept
     {
         if (auto* i = main(h, "remote_controls.suggest_page"))
-            i->suggestedPage_.store(page, std::memory_order_release);
+        {
+            i->suggestedPage_.store(page, std::memory_order_relaxed);
+            i->pageSuggestionSerial_.fetch_add(1, std::memory_order_release);
+        }
     }
 
     // ---- org.sixteen.screen-host/2 ----

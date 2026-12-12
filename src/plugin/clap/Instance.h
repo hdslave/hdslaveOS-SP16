@@ -245,7 +245,10 @@ public:
 
     // Host-extension notifications for the parts above the instance (remote controls, screen, presets).
     bool takeRemoteControlsChanged() noexcept { return remoteChanged_.exchange(false, std::memory_order_acq_rel); }
-    clap_id suggestedPage() const noexcept { return suggestedPage_.load(std::memory_order_acquire); }
+    // Both suggest_page and the encoder controls run on the main thread. A new
+    // request for the same page matters after a manual encoder page change.
+    clap_id suggestedPage() const noexcept { return suggestedPage_.load(std::memory_order_relaxed); }
+    std::uint32_t pageSuggestionSerial() const noexcept { return pageSuggestionSerial_.load(std::memory_order_acquire); }
     bool takeRedrawRequest() noexcept { return redraw_.exchange(false, std::memory_order_acq_rel); }
     bool takePresetLoaded() noexcept { return presetLoaded_.exchange(false, std::memory_order_acq_rel); }
     const std::string& presetError() const noexcept { return presetError_; }
@@ -380,6 +383,7 @@ private:
     std::atomic<bool> startFailed_ = false;  // start_processing failed since the last activate (audio → main)
     bool startFailLogged_ = false;
     std::atomic<clap_id> suggestedPage_ {CLAP_INVALID_ID};
+    std::atomic<std::uint32_t> pageSuggestionSerial_ {0};
     std::string presetError_;
     mutable std::atomic<std::uint64_t> hostViolations_ {0}, pluginViolations_ {0};
     std::atomic<std::uint64_t> processErrors_ {0};

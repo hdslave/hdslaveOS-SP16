@@ -88,6 +88,7 @@ private:
         bool pending = false, released = true;
     } pad_;
     void buildFallback();
+    void followSuggestion();
     bool readBank(ControlPage& out) const; // the /1 bank the plug-in offers now (false: none)
     clap_id idFor(int knob, bool shift) const noexcept;
 
@@ -96,7 +97,7 @@ private:
     std::vector<ControlPage> pages_;
     int page_ = 0;
     bool pluginPages_ = false, bank_ = false;
-    clap_id lastSuggested_ = CLAP_INVALID_ID;
+    std::uint32_t lastSuggestion_ = 0;
     struct Gesture
     {
         clap_id id = CLAP_INVALID_ID;
