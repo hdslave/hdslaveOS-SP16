@@ -57,6 +57,7 @@ struct PatternData
     std::array<model::PatternMidiProgram, base::kTracks> midiPrograms {};
     // POLYMETER (model/TrackLoop.h): bit t = track t steps on its own grid, grids[t]; `reset` = the pattern's RESET.
     std::uint16_t ownGridMask = 0;
+    std::uint16_t frozenGenerators = 0; // these tracks already contain the output of GENERATE
     model::PhaseReset reset = model::PhaseReset::Free;
     std::array<model::trackloop::Grid, base::kTracks> grids {};
     // FOLLOW ACTIONS (engine/seq/FollowPlayer.h): the pattern's rule, each track's, and bit t = track t has a trigger.

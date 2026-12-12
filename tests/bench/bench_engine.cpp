@@ -17,6 +17,7 @@
 //   sequencer_shift_all        EUCLID with MIDI FX SHIFT on every track
 //   sequencer_conditions       the same grids with different pass conditions on all tracks
 //   sequencer_frozen_passes    conditions counting the original one-bar passes after FREEZE TO PATTERN
+//   sequencer_printed_generator  eight tracks with printed notes alongside eight live generators
 //   engine_mod_envelopes       16 retriggering attack, hold and decay envelopes routed to cutoff
 //   sequencer_gate_offs        one block of MIDI gate releases with no transposed plug-in notes held
 //   engine_16_scratch          16 playing stereo samples scrubbed bidirectionally by the touch strip
@@ -152,7 +153,13 @@ void sequencerBench(bench::State& state, bool polymeter, bool zeroLocks = false,
     pattern.length = base::kStepsPerPattern;
     for (int t = 0; t < base::kTracks; ++t)
     {
-        if (polymeter)
+        if (generate && conditions == Conditions::Frozen && t % 2 == 0)
+        {
+            pattern.printedGenerator[t] = pattern.midiFxOff[t] = true;
+            for (int s = 0; s < pattern.length; s += 2)
+                pattern.cells[t][s].trig = model::Trig::Full;
+        }
+        else if (polymeter)
         {
             pattern.loops.length[t] = generate ? 0 : static_cast<std::uint8_t>(5 + t % 8);
             pattern.loops.rate[t] = t % 2 == 0 ? model::TrackRate::ThirtySecond : model::TrackRate::SixteenthTriplet;
@@ -397,6 +404,11 @@ BENCH(sequencer_conditions, 18000)
 BENCH(sequencer_frozen_passes, 18000)
 {
     sequencerBench(state, true, false, -1, Conditions::Frozen);
+}
+
+BENCH(sequencer_printed_generator, 18000)
+{
+    sequencerBench(state, false, false, model::kGenCellEuclid, Conditions::Frozen);
 }
 
 BENCH(engine_mod_envelopes, 18000)

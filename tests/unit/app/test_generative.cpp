@@ -455,6 +455,37 @@ TEST_CASE_METHOD(GenerateArea, "GENERATE exposes only the selected modules and k
     CHECK(pat == *original);
 }
 
+TEST_CASE_METHOD(GenerateArea, "FREEZE plays printed steps until PATTERN OFF is released", "[app][generative]")
+{
+    gen.hits = 1;
+    gen.route = model::GenRoute::Play;
+    pat.cells[0][7].trig = model::Trig::Full;
+    pat.midiFxOff[0] = true;
+    CHECK(preview().output[0]); // manually bypassing MIDI FX keeps the generator live
+    pat.printedGenerator[0] = true;
+    const auto& v = preview();
+    REQUIRE(v.frozen);
+    const auto* controls = static_cast<const gui::screens::GenerateControls*>(router.view("generate.controls"));
+    REQUIRE(controls != nullptr);
+    CHECK(controls->frozen);
+    CHECK(v.wheelOut == (1u << 7));
+    CHECK(v.wheelGated == 0);
+    CHECK(v.gated[7]); // WRITE STEPS still previews the edit
+    CHECK(v.wheelVel[7] == pat.cells[0][7].velocity);
+    CHECK(v.output.count() == 1);
+    CHECK(v.output[7]);
+    const auto* seq = static_cast<const gui::screens::SequenceView*>(router.view("sequence"));
+    REQUIRE(seq != nullptr);
+    CHECK_FALSE(seq->generative);
+    pat.midiFxOff[0] = false;
+    CHECK_FALSE(preview().frozen);
+    controls = static_cast<const gui::screens::GenerateControls*>(router.view("generate.controls"));
+    REQUIRE(controls != nullptr);
+    CHECK_FALSE(controls->frozen);
+    CHECK(preview().output[0]);
+    CHECK_FALSE(preview().output[7]);
+}
+
 TEST_CASE_METHOD(GenerateArea, "GENERATE previews the original condition passes after FREEZE expands the pattern",
                  "[app][generative][condition]")
 {

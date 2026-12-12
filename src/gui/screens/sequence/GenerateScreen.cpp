@@ -453,7 +453,7 @@ private:
         // 2. ROUTE (PLAY / GATE / ADD)
         drawPillBar(dl, ctx, kRouteSeg, kRouteLabels, v.route, focus_ == Route, on ? trackInk : p.surface3, on);
 
-        const auto hint = kRouteHints[std::clamp(v.route, 0, 2)];
+        const auto hint = v.frozen ? "FROZEN (MIDI FX)" : kRouteHints[std::clamp(v.route, 0, 2)];
         dl.text(kRouteHint.x + 6, CapMid{kTopMid}, Align::Left,
                 fitStyle(ctx.measure, {TextStyleId::Body, TextStyleId::Label}, hint, kRouteHint.w - 12), p.text2, hint);
 

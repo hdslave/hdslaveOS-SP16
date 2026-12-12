@@ -1182,6 +1182,8 @@ TEST_CASE("stock project sidecar keeps the step chance: the track PROBABILITY an
     auto source = model::newProject();
     source->scenes[0].tracks[3].seq.condition = 2;
     source->scenes[0].patterns[1].loops.conditionLength[3] = 8;
+    source->scenes[0].patterns[1].printedGenerator[3] = true;
+    source->scenes[0].patterns[1].midiFxOff[3] = true;
     source->scenes[0].tracks[3].lfo.envelopeAttack = 43;
     source->scenes[0].tracks[3].lfo.envelopeHold = 28;
     source->scenes[0].patterns[1].setLock({5, 3, model::LockSlot::Condition, 11});
@@ -1198,6 +1200,7 @@ TEST_CASE("stock project sidecar keeps the step chance: the track PROBABILITY an
     REQUIRE(restoreProjectSidecar(sidecar.value(), stock.tree, *project));
     CHECK(project->scenes[0].tracks[3].seq.condition == 2);
     CHECK(project->scenes[0].patterns[1].loops.conditionLength[3] == 8);
+    CHECK(project->scenes[0].patterns[1].generatorFrozen(3));
     CHECK(project->scenes[0].tracks[3].lfo.envelopeAttack == 43);
     CHECK(project->scenes[0].tracks[3].lfo.envelopeHold == 28);
     const auto* condition = project->scenes[0].patterns[1].lock(5, 3, model::LockSlot::Condition);

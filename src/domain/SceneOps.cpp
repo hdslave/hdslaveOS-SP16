@@ -735,6 +735,7 @@ Column columnValues(const Pattern& p, int track)
     c.rate = p.loops.rate[at(track)];
     c.follow = p.trackFollow[at(track)];
     c.midiFxOff = p.midiFxOff[at(track)];
+    c.printedGenerator = p.printedGenerator[at(track)];
     c.midiProgram = p.midiPrograms[at(track)];
     return c;
 }
@@ -751,6 +752,7 @@ void putColumnValues(Pattern& p, int track, const Column& c)
     p.loops.rate[at(track)] = c.rate;
     p.trackFollow[at(track)] = c.follow;
     p.midiFxOff[at(track)] = c.midiFxOff;
+    p.printedGenerator[at(track)] = c.printedGenerator;
     p.midiPrograms[at(track)] = c.midiProgram;
 }
 

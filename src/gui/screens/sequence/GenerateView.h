@@ -20,6 +20,7 @@ struct GenerateControls
 
     // Settings
     bool enabled = false;
+    bool frozen = false; // this pattern plays the take printed by MIDI FX
     int hits = 4;
     int length = 16;          // 0 = LOOP
     int effectiveLength = 16; // resolved 1..128

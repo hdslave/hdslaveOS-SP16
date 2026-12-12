@@ -777,6 +777,8 @@ TEST_CASE("model codec: envelope routing and aftertouch settings round trip", "[
     track.lfo.envelopeHold = 18;
     track.seq.condition = 2;
     project->scenes[0].patterns[0].loops.conditionLength[0] = 8;
+    project->scenes[0].patterns[0].printedGenerator[0] = true;
+    project->scenes[0].patterns[0].midiFxOff[0] = true;
     track.seq.probability = 70;
     project->scenes[0].patterns[0].setLock({15, 0, model::LockSlot::Condition, 37});
     project->scenes[0].patterns[0].setLock({15, 0, model::LockSlot::Probability, 45});

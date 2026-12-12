@@ -138,7 +138,8 @@ struct SequencePart
         view.sliceCount = std::max(0, slices);
         view.playStep = sh.playStep(view.length, &view.playFraction);
         fillLoop(pat, t);
-        paintGenerative(seq);
+        if (! pat.generatorFrozen(static_cast<std::size_t>(t)))
+            paintGenerative(seq);
         return &view;
     }
 
@@ -208,6 +209,7 @@ struct SequencePart
         const int span = std::max(1, v.loopLength);
         const int effLen = engine::seq::cellSteps(spec, span);
         v.enabled = spec.enabled;
+        v.frozen = pat.generatorFrozen(ti);
         v.hits = spec.hits;
         v.length = spec.length;
         v.effectiveLength = effLen;
@@ -363,16 +365,19 @@ struct SequencePart
             const auto bit = onWheel ? std::uint32_t{1} << index : 0u;
             if (st)
                 genView.wheelStored |= bit;
-            if (st && ! d.play)
+            if (! genView.frozen && st && ! d.play)
                 genView.wheelGated |= bit;
-            if (! d.play || (param && ! voiced))
+            // WRITE STEPS still previews the edit. OUT follows the printed notes until MIDI FX is re-enabled.
+            const bool generated = voiced && ! genView.frozen;
+            const bool audible = genView.frozen ? st && ! param : d.play && (! param || voiced);
+            if (! audible)
                 continue;
 
             int condition = track.seq.condition;
             int chance = track.seq.probability;
-            int repeats = cells[su].retrig != 0    ? cells[su].retrig
-                          : voiced && d.burst >= 2 ? d.burst
-                                                   : track.seq.retriggerCount;
+            int repeats = cells[su].retrig != 0       ? cells[su].retrig
+                          : generated && d.burst >= 2 ? d.burst
+                                                      : track.seq.retriggerCount;
             // Locks for one step and track are contiguous. Find them once, only for a possible note.
             if (! pat.locks.empty())
             {
@@ -399,7 +404,7 @@ struct SequencePart
                 continue;
             genView.output.set(su);
             genView.stepVel[su] =
-                static_cast<std::uint8_t>(voiced ? d.velocity : std::clamp<int>(cells[su].velocity, 1, 127));
+                static_cast<std::uint8_t>(generated ? d.velocity : std::clamp<int>(cells[su].velocity, 1, 127));
             if (repeats > 1)
                 genView.stepBurst[su] = static_cast<std::uint8_t>(std::min(repeats, 16));
             if (onWheel)

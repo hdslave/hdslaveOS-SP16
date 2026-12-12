@@ -2,16 +2,19 @@
 // what a MIDI or AS-1 track's MIDI FX chain plays for a pattern, written into real steps.
 //
 //   Refused (Freeze::why): a PLUGIN or audio track, no MIDI FX on the track (empty or bypassed slots), the pattern's
-//   MIDI FX already OFF for the track, no steps on the track, no empty pattern in the scene when copying,
-//   or a combined A:B cycle longer than BAR MODE allows.
+//   MIDI FX already OFF for the track, no playable notes, no empty pattern in the scene when copying, a
+//   combined loop and condition cycle or opening tail longer than BAR MODE allows, or conflicting first and later chords.
 //
 //   Render  a private Engine (as domain/Render: its own bridge and EngineSync, fed a copy of the project in which the
 //           scene's other tracks are silent) plays the pattern on loop at the scene's tempo with the project's SWING,
 //           TRANSPOSE and MASTER KEY. A warm-up lets tails carry over as on loop playback. Aim for 16 bars or
-//           40 seconds, whichever comes first, aligned to whole A:B cycles (at least one) so the take starts on
-//           the same phase as PLAY. The warm-up consumes 1ST. FOLLOW ACTIONS are off during rendering.
+//           40 seconds, whichever comes first, aligned to whole cycles (at least one) so the take starts on
+//           the same phase as PLAY. With 1ST or !1ST, allow extra warm-up to hear the opening through the
+//           BAR MODE limit and one more repeat. Compare it with the warmed take to determine which steps
+//           need a condition. FOLLOW ACTIONS are off during rendering.
 //   Length  the fewest whole cycles after which the output repeats (each note has its twin one period later,
-//           within two samples). One cycle spans enough passes to restart every recurring condition together.
+//           within two samples). One cycle restarts the conditions and their loop together. Extend a repeating
+//           take by whole cycles up to the BAR MODE limit when the opening has echoes that cross a boundary.
 //           The capture window holds as many whole cycles as fit in four bars, or one longer cycle. For output
 //           that never repeats (VELOCITY / ARP RANDOM, RATCHET PROBABILITY, DRUNK), keep the window as one
 //           possible take (FreezeReport::repeats = false). Cut where no note is near to take a boundary note once.
@@ -28,7 +31,9 @@
 //           with the chord's velocity and offset, and the locks NOTE (less the track's TRANSPOSE, which playback adds
 //           again), NOTE2–4 (intervals; OFF where the track's own would add a note), VELOCITY and LENGTH (0.25–64
 //           steps: shorter notes play 0.25, counted as short), RETRIGGER CNT 1 and OFF SET where the track's own
-//           would change the step, and ALWAYS and PROBABILITY 100 where the track defaults would gate it again.
+//           would change the step, 1ST or !1ST for notes unique to one take, and ALWAYS and PROBABILITY 100
+//           where the track defaults would gate the result again. A take made with GENERATE active plays
+//           its printed steps while PATTERN OFF is set. Other patterns keep their live generator.
 //           A frozen length longer than the source repeats the other tracks' columns and every motion lane, and what
 //           counts the source's passes is kept where it can be (Longer).
 //   Longer  a frozen pattern of N passes is one pass of the target. Other tracks with conditional triggers keep

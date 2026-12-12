@@ -565,7 +565,7 @@ void Sequencer::emit(const Where& w, double a, double b, bool current, notes::No
     const int len = pd->length > 0 ? pd->length : 1;
     const double lo = a - kEpsPpq, hi = b - kEpsPpq;
     const unsigned sources = w.scene == srcScene_ && w.pattern == srcPattern_ ? srcMask_ : 0;
-    const unsigned gen = genVoice_[static_cast<std::size_t>(w.scene)];
+    const unsigned gen = genVoice_[static_cast<std::size_t>(w.scene)] & ~static_cast<unsigned>(pd->frozenGenerators);
     const unsigned voiced = pd->tracksWithSteps | gen;
     const unsigned ownTracks = pd->ownGridMask & voiced;
     const unsigned mainTracks = voiced & ~(pd->ownGridMask | sources);
@@ -662,8 +662,9 @@ void Sequencer::emit(const Where& w, double a, double b, bool current, notes::No
                 at = std::max(at, a); // moved before the segment by a SHIFT made earlier: now
             // Only evaluate the rhythm for a point in this block or an upcoming zero-velocity fade.
             const auto& spec = generative(w.scene, t);
+            const bool generate = spec.enabled && (pd->frozenGenerators & (1u << t)) == 0;
             const bool play =
-                spec.enabled ? generateStep(c, spec, stored, s, len, GenClock::at(gridAt - w.runStart), t) : stored;
+                generate ? generateStep(c, spec, stored, s, len, GenClock::at(gridAt - w.runStart), t) : stored;
             const bool zeroVelocity = c.kind == notes::NoteKind::On && c.zeroVelocity();
             if ((! stored && ! play) || (future && ! zeroVelocity))
                 continue;

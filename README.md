@@ -238,8 +238,12 @@ In the solo view, tracks **2** and **11** are soloed. Track **6** is muted, and 
   current pattern's steps dry. FREEZE TO PATTERN (MIDI and External Synth tracks) writes what the effects play into the next
   empty pattern as steps and locks, and queues it. UNDO in its report restores both. With no empty pattern, or with
   SHIFT held, it asks before replacing the shown pattern. Freeze captures whole A:B cycles starting on pass one.
-  If the combined cycle exceeds the BAR MODE limit, Freeze leaves the pattern unchanged. Other tracks keep
-  counting their original passes. Live MIDI IN keys on a MIDI or External Synth track play through its effects too.
+  Freeze keeps 1ST and !1ST notes on their intended passes. Other tracks keep counting their original passes.
+  Freeze leaves the pattern unchanged if the loop, conditions or first-pass echoes need more bars than BAR MODE
+  allows, or if different first and later chords need the same step. With GENERATE on, Freeze writes its rhythm
+  into the steps too.
+  Tap PATTERN OFF again to hear the live generator and effects.
+  Live MIDI IN keys on a MIDI or External Synth track play through its effects too.
   REC records the keys as you played them. Native projects and exported packages keep MIDI FX for DriftOS.
   EMBER16's MIDI FX load with its projects.
 - **TIME STRETCH → TWO BAND** adapts tristantinus's EMBER16 master tempo algorithm for streaming playback.

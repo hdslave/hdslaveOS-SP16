@@ -77,6 +77,9 @@ struct Pattern
     // MIDI FX OFF (FREEZE TO PATTERN): this pattern's steps of these tracks pass their MIDI FX by (pads still use them).
     std::array<bool, base::kTracks> midiFxOff {};
     std::array<PatternMidiProgram, base::kTracks> midiPrograms {};
+    // A take made with GENERATE on already contains its rhythm. Manual PATTERN OFF alone keeps GENERATE live.
+    std::array<bool, base::kTracks> printedGenerator {};
+    bool generatorFrozen(std::size_t t) const noexcept { return midiFxOff[t] && printedGenerator[t]; }
     Unknown unknown {};
     friend bool operator== (const Pattern&, const Pattern&) = default;
 

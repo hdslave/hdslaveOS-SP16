@@ -145,9 +145,10 @@ void Sequencer::emitGrid(const Where& w, const PatternData& pd, int t, const mod
                 at = std::max(at, a); // moved before the segment by a SHIFT made earlier: now
             // Only evaluate the rhythm for a point in this block or an upcoming zero-velocity fade.
             const auto& spec = generative(w.scene, t);
-            const bool play = spec.enabled ? generateStep(c, spec, stored, s - g.start, g.length,
-                                                          GenClock::at(gridAt - w.runStart, g.step), t)
-                                           : stored;
+            const bool generate = spec.enabled && (pd.frozenGenerators & track) == 0;
+            const bool play = generate ? generateStep(c, spec, stored, s - g.start, g.length,
+                                                      GenClock::at(gridAt - w.runStart, g.step), t)
+                                       : stored;
             const bool zeroVelocity = c.kind == notes::NoteKind::On && c.zeroVelocity();
             if ((! stored && ! play) || (future && ! zeroVelocity))
                 continue;

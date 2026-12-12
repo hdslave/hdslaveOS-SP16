@@ -272,7 +272,10 @@ void copySceneExtras(const model::Scene& from, model::Scene& to, const Parts& pa
         pattern.xfadeB = source.xfadeB;
         pattern.midiPrograms = source.midiPrograms;
         if (parts.midiFx)
+        {
             pattern.midiFxOff = source.midiFxOff;
+            pattern.printedGenerator = source.printedGenerator;
+        }
         for (const auto& lock : source.locks)
             if (lock.step >= kStepCount || nativeLock(lock.slot) ||
                 (lock.slot == model::LockSlot::LfoSpeed &&

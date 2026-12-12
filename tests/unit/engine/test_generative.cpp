@@ -255,6 +255,39 @@ TEST_CASE("generative: GATE keeps stored steps, ADD fills gaps, PLAY dresses a h
     CHECK(play[1].frame == frameOf(1.0));
 }
 
+TEST_CASE("generative: a frozen track keeps its printed hits on both grids until MIDI FX is re-enabled",
+          "[seq][generative][freeze]")
+{
+    const bool own = GENERATE(false, true);
+    const int route = GENERATE(0, 1, 2); // PLAY, GATE, ADD
+    CAPTURE(own, route);
+    Rig r;
+    auto p = pattern(16, 0, {1}, 87);
+    if (own)
+        p.loops.length[0] = 8;
+    p.midiFxOff[0] = true;
+    p.printedGenerator[0] = true;
+    r.setPattern(0, 0, p);
+    r.seq.setGenerative(0, 0, still(1, 8, route));
+    r.clock.play();
+    r.runUntilPpq(3.95);
+    const auto printed = r.of(NoteKind::On, 0);
+    REQUIRE(printed.size() == (own ? 2u : 1u));
+    CHECK(printed[0].frame == frameOf(0.25));
+    CHECK(printed[0].e.velocity == 87);
+    if (own)
+        CHECK(printed[1].frame == frameOf(2.25));
+
+    p.midiFxOff[0] = false;
+    r.setPattern(0, 0, p);
+    r.hits.clear();
+    r.runUntilPpq(5.95);
+    const auto live = r.of(NoteKind::On, 0);
+    REQUIRE(live.size() == (route == 1 ? 0u : route == 2 ? 2u : 1u));
+    if (route != 1)
+        CHECK(live[0].frame == frameOf(4.0));
+}
+
 TEST_CASE("generative: a bare hit does not inherit another step's lock", "[seq][generative]")
 {
     Rig r;
