@@ -1,5 +1,6 @@
 #include "engine/sources/SampleInstrument.h"
 
+#include "base/simd/F32x4.h"
 #include "dsp/BlockOps.h"
 
 #include <algorithm>
@@ -18,6 +19,33 @@ constexpr float kFadeMs = voice::TrackVoice::kFadeMs; // TRK-002 / TRK-020: 2 ms
 std::uint8_t clampFrame(int f) noexcept
 {
     return static_cast<std::uint8_t>(f < 0 ? 0 : (f > kBlockFrames - 1 ? kBlockFrames - 1 : f));
+}
+
+// A new note gets its envelope before the previous note's tails are added.
+// Both channels use the same gains. Keep the multiply and add in their original order.
+void mixStart(float* l, float* r, const float* gain, const float* tailL, const float* tailR) noexcept
+{
+    using base::simd::F32x4;
+    static_assert(kBlockFrames % 4 == 0);
+    for (int i = 0; i < kBlockFrames; i += 4)
+    {
+        const auto g = F32x4::load(gain + i);
+        (F32x4::load(l + i) * g + F32x4::load(tailL + i)).store(l + i);
+        (F32x4::load(r + i) * g + F32x4::load(tailR + i)).store(r + i);
+    }
+}
+
+// The addition still matters for signed zero and subnormals. Use a register
+// of positive zeros instead of clearing and reading two unused tail buffers.
+void addSilentTail(float* l, float* r) noexcept
+{
+    using base::simd::F32x4;
+    static_assert(kBlockFrames % 4 == 0);
+    for (int i = 0; i < kBlockFrames; i += 4)
+    {
+        (F32x4::load(l + i) + F32x4::zero()).store(l + i);
+        (F32x4::load(r + i) + F32x4::zero()).store(r + i);
+    }
 }
 } // namespace
 
@@ -336,9 +364,15 @@ bool SampleInstrument::render(float* l, float* r) noexcept
             bank_->reset(lane_); // events for a silent track (a release, a lock) must not reach the next note
         return false;
     }
-    std::memset(tailL_, 0, sizeof(tailL_));
-    std::memset(tailR_, 0, sizeof(tailR_));
-    if (numStarts_ != 0)
+    // New starts, queued events and deferred starts can hand a voice off to a tail in this block.
+    const bool starting = numStarts_ != 0;
+    const bool mixTails = starting || voice_.hasPendingEvents() || voice_.tailsActive();
+    if (mixTails)
+    {
+        std::memset(tailL_, 0, sizeof(tailL_));
+        std::memset(tailR_, 0, sizeof(tailR_));
+    }
+    if (starting)
     {
         // The envelope first: the gain just before each start frame is the old note's tail gain (PLY-042).
         const float before = bank_->currentGain(lane_);
@@ -351,16 +385,20 @@ bool SampleInstrument::render(float* l, float* r) noexcept
         }
         numStarts_ = 0;
         voice_.render(l, r, tailL_, tailR_);
-        dsp::multiply(l, gain_, kBlockFrames);
-        dsp::multiply(r, gain_, kBlockFrames);
+        mixStart(l, r, gain_, tailL_, tailR_);
     }
     else
     {
         voice_.render(l, r, tailL_, tailR_);
         bank_->process(lane_, l, r);
+        if (mixTails)
+        {
+            dsp::add(l, tailL_, kBlockFrames);
+            dsp::add(r, tailR_, kBlockFrames);
+        }
+        else
+            addSilentTail(l, r);
     }
-    dsp::add(l, tailL_, kBlockFrames);
-    dsp::add(r, tailR_, kBlockFrames);
     if (! voice_.active() && ! voice_.deferred())
         bank_->reset(lane_); // the note is over (sample end, choke, stop, no sample): nothing left to shape
     else if (voice_.mainActive() && bank_->finished(lane_))

@@ -466,6 +466,8 @@ void TrackVoice::renderRange(float* const dst[2], float* const tail[2], int from
     else
         zero(d, n);
 
+    if (! tailsActive())
+        return;
     float* t[2] = {tail[0] + from, tail[1] + from};
     float* s[2] = {scratchA_[0], scratchA_[1]};
     for (Tail* outgoing : {&tail_, &cut_})

@@ -3,6 +3,7 @@
 // block; the unit measures them (HIL), host / qemu runs rank and guard regressions only.
 //
 //   engine_empty               16 silent tracks, every FX slot Off, transport stopped
+//   sample_retrigger_tail      one stereo track over a retrigger, its release tail and steady playback
 //   live_retro_capture         live sampling ring write, preview and quantized RETRO capture at a fractional tempo
 //   engine_16_voices           16 sample tracks looping a 1 s stereo sample (RESAMPLE, pitch +3 st), transport running
 //   engine_16_pattern_int16    what a project does: 16 tracks holding a 16-bit sample (the read converts a window to
@@ -467,6 +468,29 @@ BENCH(engine_sample_scale_lamps, 24000)
         e->router().push(step);
         e->process(io.io);
         bench::doNotOptimize(e->midi().scalePadHits().blocks[4]);
+    });
+}
+
+// Four blocks at the per-voice budget. A late retrigger leaves three frames of
+// the 2 ms tail here, two blocks with the remaining fade and one without a tail.
+BENCH(sample_retrigger_tail, 24000)
+{
+    const std::unique_ptr<dsp::SampleBuffer, dsp::SampleBufferDeleter> sample(stereoSine16());
+    auto sources = std::make_unique<engine::sources::SourceBank>();
+    sources->prepare(base::kEngineRate, N);
+    auto& track = sources->sample(0);
+    track.setSample(sample.get());
+    std::array<float, N> l {}, r {};
+    base::rt::ScopedRealtimeThread rt;
+    track.push({.velocity = 127});
+    track.render(l.data(), r.data());
+    state.run([&] {
+        track.push({.velocity = 127, .frame = N - 3});
+        for (int block = 0; block < 4; ++block)
+        {
+            track.render(l.data(), r.data());
+            bench::doNotOptimize(l[0] + r[N - 1]);
+        }
     });
 }
 

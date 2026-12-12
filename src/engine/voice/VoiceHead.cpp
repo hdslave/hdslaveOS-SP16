@@ -341,12 +341,15 @@ void addWithGain(Head& h, float* const dst[2], const float* const src[2], int n)
     }
     const int m = h.fadeLeft < n ? h.fadeLeft : n;
     const float top = static_cast<float>(h.fadeLeft - 1), dg = h.delta; // frame j: (fadeLeft − 1 − j)·delta
-    for (int c = 0; c < 2; ++c)
+    float* const dl = dst[0];
+    float* const dr = dst[1];
+    const float* const sl = src[0];
+    const float* const sr = src[1];
+    for (int j = 0; j < m; ++j)
     {
-        float* d = dst[c];
-        const float* s = src[c];
-        for (int j = 0; j < m; ++j)
-            d[j] += s[j] * ((top - static_cast<float>(j)) * dg);
+        const float gain = (top - static_cast<float>(j)) * dg;
+        dl[j] += sl[j] * gain;
+        dr[j] += sr[j] * gain;
     }
     h.fadeLeft -= m;
     h.gain = static_cast<float>(h.fadeLeft) * dg;

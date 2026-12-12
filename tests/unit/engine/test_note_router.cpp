@@ -52,6 +52,40 @@ TEST_CASE("notes.router: pad 5 in PLAY mode starts track 5 at the block's frame 
     CHECK(r->src(4).voice().mainActive());
 }
 
+TEST_CASE("notes.source: a late stereo retrigger fades across blocks without replaying stale tails", "[notes]")
+{
+    TestBuffer old(dc(2048, 0.75f), dc(2048, -0.25f));
+    TestBuffer next(dc(2048, -0.0f), dc(2048, -0.0f));
+    auto r = makeRig();
+    r->src(0).setSample(old.get());
+    REQUIRE(r->router.push(Rig::event(0, NoteKind::On, 0)));
+    r->blocks(2);
+    REQUIRE(r->bank().currentGain(0) == 1.0f);
+
+    // Leave three frames in the start block. The last partial tail leaves nonzero
+    // samples in its scratch buffer when the following block has no tail at all.
+    constexpr int frame = kBlockFrames - 3;
+    r->src(0).setSample(next.get(), true);
+    REQUIRE(r->router.push(Rig::event(0, NoteKind::On, frame)));
+    for (int block = 0; block < 4; ++block)
+    {
+        REQUIRE(r->block() == 1u);
+        for (int i = 0; i < kBlockFrames; ++i)
+        {
+            const int elapsed = block * kBlockFrames + i - frame;
+            const float g = elapsed < 0 ? 1.0f : elapsed < kFade ? (kFade - 1 - elapsed) * (1.0f / kFade) : 0.0f;
+            CAPTURE(block, i);
+            CHECK(r->out[0].l[i] == 0.75f * g);
+            CHECK(r->out[0].r[i] == -0.25f * g);
+            if (elapsed >= kFade)
+            {
+                CHECK_FALSE(std::signbit(r->out[0].l[i]));
+                CHECK_FALSE(std::signbit(r->out[0].r[i]));
+            }
+        }
+    }
+}
+
 TEST_CASE("notes.router: the stock sample onset crosses a block without consuming the envelope", "[notes]")
 {
     TestBuffer buf(dc(10000));

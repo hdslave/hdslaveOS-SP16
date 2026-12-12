@@ -113,9 +113,10 @@ public:
     void setScratch(bool active, float pos01, bool contact, bool hold, bool direct) noexcept;
 
     // ---- state ----
-    bool active() const noexcept // anything sounding
+    bool active() const noexcept { return main_.active || tailsActive(); }
+    bool tailsActive() const noexcept
     {
-        return main_.active || tail_.head.active || cut_.head.active || stretch_.tailActive() || resynth_.tailActive();
+        return tail_.head.active || cut_.head.active || stretch_.tailActive() || resynth_.tailActive();
     }
     bool hasPendingEvents() const noexcept { return numEvents_ != 0 || deferred_; }
     bool mainActive() const noexcept { return main_.active; }
